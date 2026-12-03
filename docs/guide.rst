@@ -399,13 +399,100 @@ the application configures logging:
 Thread Safety
 -------------
 
-All scanlib operations can be called from any thread. The library
-internally dispatches operations to the correct thread for backends that
-require it (macOS ImageCaptureCore, Windows WIA).
+All scanlib operations can be called from any thread.  Backends whose
+native API is tied to a particular thread handle that internally: macOS
+ImageCaptureCore calls are dispatched to the main thread, and Windows WIA
+calls run on a dedicated COM worker thread that scanlib owns.
 
-Note that ``progress`` callbacks may execute on an internal thread.
-If your callback updates a GUI, dispatch to your UI thread accordingly.
-The ``next_page`` callback always runs on the caller's thread.
+Rules for callers
+~~~~~~~~~~~~~~~~~
+
+* **One operation per scanner at a time.**  Don't call ``open()``,
+  ``scan()``/``scan_pages()`` or ``close()`` on the same :class:`Scanner`
+  from two threads at once.  Use one thread per scan, or your own lock.
+* **``abort()`` is the exception:** it is safe to call from any thread,
+  at any time, including while another thread is inside ``scan()``.
+* **Different scanners can be used from different threads.**  Whether
+  they actually scan in parallel depends on the backend (see the table
+  below).
+* **Discovery can be cancelled** from another thread by passing a
+  :class:`threading.Event` as ``cancel`` to :func:`list_scanners`.
+
+Callbacks
+~~~~~~~~~
+
+The ``next_page`` callback always runs on the thread that called
+``scan()``/``scan_pages()``.  The ``progress`` callback may run on an
+internal thread.  If it updates a GUI, hand the update to your UI thread
+(for example with ``QMetaObject.invokeMethod``, ``wx.CallAfter`` or
+``root.after``).  Returning ``False`` from ``progress`` aborts the scan
+from whatever thread it runs on.
+
+.. list-table:: Where calls run, per backend
+   :header-rows: 1
+   :widths: 18 32 25 25
+
+   * - Backend
+     - Scanner operations run on
+     - ``progress`` runs on
+     - Two scanners at once
+   * - eSCL
+     - the calling thread (plain HTTP)
+     - the calling thread
+     - in parallel
+   * - SANE
+     - the calling thread (``libsane`` via ctypes)
+     - the calling thread
+     - in parallel, if the SANE driver allows it
+   * - WIA (Windows)
+     - scanlib's COM worker thread
+     - the COM worker thread
+     - one after the other
+   * - ImageCaptureCore (macOS)
+     - the main thread (dispatched)
+     - mostly the main thread (scan updates); start and end on an internal
+       thread
+     - one after the other
+
+Using scanlib from asyncio
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+scanlib's API is blocking.  From async code, run each call in a worker
+thread so the event loop stays responsive:
+
+.. code-block:: python
+
+   import asyncio
+   import scanlib
+
+   async def scan_first():
+       scanners = await asyncio.to_thread(scanlib.list_scanners)
+       scanner = scanners[0]
+       await asyncio.to_thread(scanner.open)
+       try:
+           return await asyncio.to_thread(scanner.scan)
+       finally:
+           await asyncio.to_thread(scanner.close)
+
+To cancel, call ``scanner.abort()`` (for example from a task's
+cancellation handler); the blocked ``scan()`` raises :class:`ScanAborted`.
+On macOS, the main thread must still run an ``NSRunLoop`` (see below), and
+a plain ``asyncio.run()`` script doesn't.  Use ``SCANLIB_ESCL=1`` there.
+
+Free-threaded Python
+~~~~~~~~~~~~~~~~~~~~
+
+scanlib supports the free-threaded (GIL-disabled) builds of CPython,
+3.14t and later, and ships wheels for them.  Importing scanlib, and on
+macOS pyobjc, does not re-enable the GIL, and CI checks this on every
+platform.  The C accelerator that does pixel conversion, rotation and image
+decoding releases the GIL and keeps no shared state, so pages from
+different scans can be processed fully in parallel.
+
+The rules above still apply unchanged.  Free-threading makes CPU-bound
+work such as ``build_pdf()`` or encoding pages truly parallel, but it does
+not make it safe to drive one :class:`Scanner` from several threads, and
+it does not lift the per-backend serialization shown in the table.
 
 .. _macos-run-loop:
 

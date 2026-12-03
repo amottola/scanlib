@@ -15,7 +15,7 @@ A multiplatform document scanning library for Python with platform-native scanni
 - **Minimal dependencies** — no external image or PDF processing libraries; JPEG uses platform-native encoders, PNG uses stdlib `zlib`, PDF assembly uses only the standard library
 - **Multi-page scanning** — automatic document feeder support and flatbed multi-page with a simple callback
 - **Page-level control** — preview, rotate, reorder, and encode individual pages as JPEG or PNG before assembling the final PDF
-- **Thread-safe** — call from any thread; backend threading is handled internally
+- **Thread-safe** — call from any thread; backend threading is handled internally. Supports free-threaded (GIL-disabled) Python 3.14t+
 - **Progress & cancellation** — monitor scan progress and abort mid-scan via callback
 
 ## Backends
