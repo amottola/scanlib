@@ -41,6 +41,10 @@
 
 ### Packaging
 
+- **Python 3.9 is no longer supported; Python 3.15 is.** scanlib now requires
+  Python 3.10 or later (3.9 reached end of life in October 2025). The stable-ABI
+  wheel is now tagged `cp310-abi3`, and free-threaded wheels are built for
+  3.14t and 3.15t.
 - License metadata now uses the SPDX form (`license = "MIT"` plus
   `license-files`), fixing setuptools' deprecation warning during builds.
   Building from source requires setuptools 77 or later.

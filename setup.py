@@ -14,11 +14,11 @@ if sys.platform == "linux":
 free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 py_limited_api = not free_threaded
 if py_limited_api:
-    define_macros.append(("Py_LIMITED_API", "0x03090000"))
+    define_macros.append(("Py_LIMITED_API", "0x030A0000"))
 
 options = {}
 if py_limited_api:
-    options["bdist_wheel"] = {"py_limited_api": "cp39"}
+    options["bdist_wheel"] = {"py_limited_api": "cp310"}
 
 setup(
     ext_modules=[

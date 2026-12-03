@@ -34,7 +34,7 @@ The eSCL (AirScan) backend discovers and drives network scanners directly over H
 pip install scanlib
 ```
 
-Python 3.9+. Pre-built wheels available for all major platforms. On Linux, SANE and libjpeg must be installed at the system level:
+Python 3.10+. Pre-built wheels available for all major platforms. On Linux, SANE and libjpeg must be installed at the system level:
 
 ```bash
 # Debian / Ubuntu

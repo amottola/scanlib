@@ -25,7 +25,7 @@ Requirements & Installation
 
    pip install scanlib
 
-**Python 3.9** or later is required. Pre-built wheels are available for all
+**Python 3.10** or later is required. Pre-built wheels are available for all
 major platforms. When installing from source, a C compiler is needed to
 build the bundled accelerator extension.
 
