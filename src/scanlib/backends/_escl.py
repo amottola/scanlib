@@ -20,6 +20,7 @@ Conversion: ``escl = round(tenths_mm * 300 / 254)``,
 from __future__ import annotations
 
 import http.client
+import logging
 import ssl
 import threading
 import xml.etree.ElementTree as ET
@@ -30,6 +31,7 @@ from .._jpeg import decode_jpeg
 from .._mdns import discover_escl_services
 from .._types import (
     DISCOVERY_TIMEOUT,
+    MSG_NO_IMAGE,
     ColorMode,
     FeederEmptyError,
     ScanAborted,
@@ -46,7 +48,10 @@ from .._types import (
     SourceInfo,
     check_progress,
     normalize_resolutions,
+    scan_failure,
 )
+
+_log = logging.getLogger(__name__)
 
 # eSCL XML namespaces
 _SCAN_NS = "http://schemas.hp.com/imaging/escl/2011/05/03"
@@ -113,14 +118,22 @@ _SOURCE_TO_ESCL = {
 
 
 def _error_detail(body: bytes, limit: int = 200) -> str:
-    """Return ``": <text>"`` from an HTTP error body, or ``""`` if empty.
+    """Return the text of an HTTP error body for the log (``""`` if empty).
 
-    Error responses are usually short text or XML explaining the failure;
-    decode leniently and truncate so a binary or huge body can't flood the
-    message.
+    Error responses are usually short text or XML explaining the failure
+    (e.g. an unsupported resolution); decode leniently and truncate so a
+    binary or huge body can't flood the log.
     """
-    text = " ".join(body[:limit].decode("utf-8", errors="replace").split())
-    return f": {text}" if text else ""
+    return " ".join(body[:limit].decode("utf-8", errors="replace").split())
+
+
+def _http_failure(message: str, method: str, url: str, status: int, body: bytes):
+    """Build a ScanError for an unexpected HTTP status (body goes to detail)."""
+    detail = f"{method} {url} returned {status}"
+    text = _error_detail(body)
+    if text:
+        detail += f": {text}"
+    return scan_failure(_log, message, code=f"HTTP {status}", detail=detail)
 
 
 class _EsclConnection:
@@ -150,12 +163,17 @@ class _EsclConnection:
 
     def get_capabilities(self) -> ET.Element:
         conn = self._connect()
-        conn.request("GET", f"{self.base_path}/ScannerCapabilities")
+        url = f"{self.base_path}/ScannerCapabilities"
+        conn.request("GET", url)
         resp = conn.getresponse()
         body = resp.read()
         if resp.status != 200:
-            raise ScanError(
-                f"ScannerCapabilities returned {resp.status}{_error_detail(body)}"
+            raise _http_failure(
+                "Could not read the scanner capabilities",
+                "GET",
+                url,
+                resp.status,
+                body,
             )
         return ET.fromstring(body)
 
@@ -240,26 +258,40 @@ class _EsclConnection:
                     time.sleep(delay)
                     self._conn = None
                     continue
-                reason = (
-                    "busy (HTTP 409 Conflict)"
-                    if resp.status == 409
-                    else "unavailable (HTTP 503)"
-                )
-                raise ScannerBusyError(
-                    f"Scanner {reason} — in use by another session or "
-                    f"application; still not ready after {retries} attempts."
+                raise scan_failure(
+                    _log,
+                    ScannerBusyError._DEFAULT,
+                    detail=(
+                        f"POST {self.base_path}/ScanJobs returned {resp.status} "
+                        f"on {self.ip}:{self.port}; still not ready after "
+                        f"{retries} attempts"
+                    ),
+                    cls=ScannerBusyError,
                 )
             if resp.status not in (200, 201):
-                # Scanners usually say *why* they rejected the settings
-                # (e.g. an unsupported resolution) in the response body.
-                raise ScanError(
-                    f"ScanJobs POST returned {resp.status}" f"{_error_detail(body)}"
+                # 4xx: the scanner refused this job's settings; the body
+                # usually says why (logged via detail).
+                message = (
+                    "The scanner rejected the scan settings"
+                    if 400 <= resp.status < 500
+                    else "Could not start the scan"
+                )
+                raise _http_failure(
+                    message,
+                    "POST",
+                    f"{self.base_path}/ScanJobs",
+                    resp.status,
+                    body,
                 )
             break
 
         location = resp.getheader("Location")
         if not location:
-            raise ScanError("No Location header in ScanJobs response")
+            raise scan_failure(
+                _log,
+                "Could not start the scan",
+                detail="ScanJobs response has no Location header",
+            )
         # Location may be absolute URL or relative path
         parsed = urlparse(location)
         job_path = parsed.path
@@ -279,7 +311,13 @@ class _EsclConnection:
         if resp.status == 404:
             return None  # no more pages
         if resp.status != 200:
-            raise ScanError(f"NextDocument returned {resp.status}{_error_detail(body)}")
+            raise _http_failure(
+                "Scan failed while transferring the image",
+                "GET",
+                url,
+                resp.status,
+                body,
+            )
         content_type = resp.getheader("Content-Type", "image/jpeg")
         return body, content_type
 
@@ -760,7 +798,11 @@ class EsclBackend:
         # Parse ID to create a new connection (for open_by_id)
         conn = _parse_escl_id(scanner.id)
         if conn is None:
-            raise ScanError(f"Unknown eSCL scanner: {scanner.id}")
+            raise scan_failure(
+                _log,
+                "Could not open the scanner",
+                detail=f"invalid eSCL scanner id {scanner.id!r}",
+            )
         self._connections[scanner.id] = conn
         return conn
 
@@ -775,13 +817,20 @@ class EsclBackend:
         except OSError as exc:
             # Socket-level failure: host unreachable, connection refused, or
             # timed out — the scanner is offline, asleep, or disconnected.
-            raise ScannerUnavailableError(
-                f"Scanner at {conn.ip}:{conn.port} is unavailable — it may be "
-                "offline, asleep, or disconnected. Check that it is powered on "
-                "and reachable, then try again."
+            raise scan_failure(
+                _log,
+                ScannerUnavailableError._DEFAULT,
+                detail=f"{conn.ip}:{conn.port} did not respond: {exc!r}",
+                cls=ScannerUnavailableError,
             ) from exc
         except Exception as exc:
-            raise ScanError(f"Failed to get scanner capabilities: {exc}") from exc
+            raise scan_failure(
+                _log,
+                "Could not read the scanner capabilities",
+                code=type(exc).__name__,
+                detail=f"{conn.ip}:{conn.port}: {exc!r}",
+                exc_info=exc,
+            ) from exc
 
         sources, defaults, source_names = _parse_capabilities(caps_xml)
         scanner._sources = sources
@@ -825,14 +874,33 @@ class EsclBackend:
         # scanners that don't report AdfState fall through to the job (and
         # the page_num == 0 check below still catches an empty feeder).
         if is_feeder and conn.get_adf_state() == "ScannerAdfEmpty":
-            raise FeederEmptyError("No documents in feeder")
+            raise scan_failure(
+                _log,
+                FeederEmptyError._DEFAULT,
+                detail="ScannerStatus reports AdfState=ScannerAdfEmpty",
+                cls=FeederEmptyError,
+            )
 
         try:
             job_path = conn.create_job(settings_xml)
         except ScanError:
             raise
+        except OSError as exc:
+            raise scan_failure(
+                _log,
+                ScannerUnavailableError._DEFAULT,
+                detail=f"POST ScanJobs to {conn.ip}:{conn.port} failed: {exc!r}",
+                cls=ScannerUnavailableError,
+            ) from exc
         except Exception as exc:
-            raise ScanError(f"Failed to create scan job: {exc}") from exc
+            raise scan_failure(
+                _log,
+                "Could not start the scan",
+                code=type(exc).__name__,
+                detail=f"POST ScanJobs to {conn.ip}:{conn.port} failed: {exc!r}",
+                exc_info=exc,
+            ) from exc
+        _log.debug("Created eSCL job %s with settings: %s", job_path, settings_xml)
 
         # Scanner is now physically scanning — report indeterminate progress
         check_progress(options.progress, -1)
@@ -842,7 +910,7 @@ class EsclBackend:
             while True:
                 if scanner._abort_event.is_set():
                     conn.delete_job(job_path)
-                    raise ScanAborted("Scan aborted")
+                    raise ScanAborted()
 
                 try:
                     result = conn.get_next_document(job_path)
@@ -851,8 +919,20 @@ class EsclBackend:
                     raise
                 except Exception as exc:
                     if page_num > 0 and is_feeder:
-                        break  # connection error after pages = feeder empty
-                    raise ScanError(f"Failed to retrieve scan data: {exc}") from exc
+                        # Connection error after pages = feeder empty.
+                        _log.debug(
+                            "Feeder run ended after %d page(s): %r", page_num, exc
+                        )
+                        break
+                    if isinstance(exc, ScanError):
+                        raise
+                    raise scan_failure(
+                        _log,
+                        "Scan failed while transferring the image",
+                        code=type(exc).__name__,
+                        detail=f"GET {job_path}/NextDocument failed: {exc!r}",
+                        exc_info=exc,
+                    ) from exc
 
                 if result is None:
                     break  # no more pages
@@ -862,7 +942,16 @@ class EsclBackend:
                 try:
                     page = _decode_scan_response(doc_data, content_type)
                 except Exception as exc:
-                    raise ScanError(f"Failed to decode scan data: {exc}") from exc
+                    raise scan_failure(
+                        _log,
+                        "Could not read the image sent by the scanner",
+                        code=type(exc).__name__,
+                        detail=(
+                            f"decoding {len(doc_data)} bytes of {content_type!r} "
+                            f"failed: {exc!r}"
+                        ),
+                        exc_info=exc,
+                    ) from exc
 
                 check_progress(options.progress, min(page_num * 99, 99))
                 yield page
@@ -875,15 +964,28 @@ class EsclBackend:
                 # empty; a flatbed job with no data is a scan failure.  Match
                 # the SANE/macOS/WIA backends rather than yielding nothing.
                 if is_feeder:
-                    raise FeederEmptyError("No documents in feeder")
-                raise ScanError("Scan completed but no image data was received")
+                    raise scan_failure(
+                        _log,
+                        FeederEmptyError._DEFAULT,
+                        detail="feeder job returned no document",
+                        cls=FeederEmptyError,
+                    )
+                raise scan_failure(
+                    _log, MSG_NO_IMAGE, detail="flatbed job returned no document"
+                )
 
         except (ScanAborted, ScanError):
             conn.delete_job(job_path)
             raise
         except Exception as exc:
             conn.delete_job(job_path)
-            raise ScanError(f"Scan failed: {exc}") from exc
+            raise scan_failure(
+                _log,
+                "Scan failed",
+                code=type(exc).__name__,
+                detail=f"unexpected error during job {job_path}: {exc!r}",
+                exc_info=exc,
+            ) from exc
         else:
             conn.delete_job(job_path)
 

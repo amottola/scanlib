@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import logging
 import math
 import re
 import threading
@@ -15,6 +16,11 @@ from _scanlib_accel import trim_rows
 
 from .._types import (
     DISCOVERY_TIMEOUT,
+    MSG_ACCESS_DENIED,
+    MSG_COVER_OPEN,
+    MSG_NO_IMAGE,
+    MSG_NOT_OPEN,
+    MSG_PAPER_JAM,
     ColorMode,
     FeederEmptyError,
     ScanArea,
@@ -30,8 +36,11 @@ from .._types import (
     ScanSource,
     SourceInfo,
     check_progress,
+    scan_failure,
     wait_or_cancel,
 )
+
+_log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Load libsane
@@ -222,7 +231,7 @@ if _lib is not None:
 
 
 def _status_message(status: int, context: str = "") -> str:
-    """Format a human-readable message for a ``SANE_Status`` code."""
+    """Format a technical (log) message for a ``SANE_Status`` code."""
     name = _STATUS_NAMES.get(status, f"unknown ({status})")
     msg = f"SANE error: {name}"
     if context:
@@ -230,35 +239,73 @@ def _status_message(status: int, context: str = "") -> str:
     return msg
 
 
-def _status_error(status: int, context: str = "") -> ScanError:
+# Statuses with a specific, actionable message for the user.  Anything else
+# gets the caller's generic phrase plus the numeric code.
+_STATUS_USER_MESSAGES = {
+    _STATUS_JAMMED: MSG_PAPER_JAM,
+    _STATUS_COVER_OPEN: MSG_COVER_OPEN,
+    _STATUS_ACCESS_DENIED: MSG_ACCESS_DENIED,
+}
+
+
+def _status_error(status: int, what: str, call: str = "") -> ScanError:
     """Build a :class:`ScanError` for *status*, tagged with ``.sane_status``.
 
-    Callers classify the failure by the numeric ``SANE_Status`` code on the
+    *what* is the short user-facing phrase ("Could not start the scan");
+    *call* names the SANE call and arguments, logged as detail.  Callers
+    classify the failure by the numeric ``SANE_Status`` code on the
     exception rather than by parsing the message text.
     """
-    err = ScanError(_status_message(status, context))
+    detail = _status_message(status, call)
+    user_msg = _STATUS_USER_MESSAGES.get(status)
+    if user_msg is not None:
+        err = scan_failure(_log, user_msg, detail=detail)
+    else:
+        err = scan_failure(_log, what, code=f"SANE {status}", detail=detail)
     err.sane_status = status
     return err
 
 
-def _check_status(status: int, context: str = "") -> None:
+def _check_status(status: int, what: str, call: str = "") -> None:
     if status != _STATUS_GOOD:
         if status == _STATUS_DEVICE_BUSY:
-            raise ScannerBusyError()
+            raise scan_failure(
+                _log,
+                ScannerBusyError._DEFAULT,
+                detail=_status_message(status, call),
+                cls=ScannerBusyError,
+            )
         if status == _STATUS_IO_ERROR:
             # I/O error means communication with the device failed — it is
             # offline, asleep, or disconnected, not held by another session.
-            raise ScannerUnavailableError(
-                f"{_status_message(status, context)} — the scanner may be "
-                "offline, asleep, or disconnected."
+            raise scan_failure(
+                _log,
+                ScannerUnavailableError._DEFAULT,
+                detail=_status_message(status, call),
+                cls=ScannerUnavailableError,
             )
-        raise _status_error(status, context)
+        raise _status_error(status, what, call)
+
+
+# User-facing names for the SANE options scanlib sets.
+_OPTION_LABELS = {
+    "source": "source",
+    "mode": "color mode",
+    "resolution": "resolution",
+    "tl-x": "scan area",
+    "tl-y": "scan area",
+    "br-x": "scan area",
+    "br-y": "scan area",
+}
 
 
 def _ensure_lib() -> None:
     if _lib is None:
-        raise ScanError(
-            "libsane not found. Install SANE (e.g. 'apt install libsane-dev')."
+        raise scan_failure(
+            _log,
+            "SANE is not installed. Install it (e.g. 'apt install libsane1') "
+            "and try again",
+            detail="ctypes.util.find_library('sane') returned None",
         )
 
 
@@ -266,7 +313,7 @@ def _init() -> None:
     _ensure_lib()
     version = ctypes.c_int()
     status = _lib.sane_init(ctypes.byref(version), None)
-    _check_status(status, "sane_init")
+    _check_status(status, "Could not initialize the scanner system", "sane_init")
 
 
 def _get_devices() -> list[tuple[str, str, str, str]]:
@@ -278,7 +325,7 @@ def _get_devices() -> list[tuple[str, str, str, str]]:
     # doing so is both wasteful and noisy (those C backends print HTTP 404
     # messages to stdout/stderr during discovery).
     status = _lib.sane_get_devices(ctypes.byref(device_list), ctypes.c_int(1))
-    _check_status(status, "sane_get_devices")
+    _check_status(status, "Could not list the scanners", "sane_get_devices")
 
     result = []
     i = 0
@@ -344,7 +391,7 @@ def _open_device(name: str) -> _SaneDevice:
     _ensure_lib()
     handle = _SANE_Handle()
     status = _lib.sane_open(name.encode("utf-8"), ctypes.byref(handle))
-    _check_status(status, f"sane_open({name!r})")
+    _check_status(status, "Could not open the scanner", f"sane_open({name!r})")
     return _SaneDevice(handle)
 
 
@@ -391,7 +438,11 @@ class _SaneDevice:
     def _get_descriptor(self, option_num: int) -> _SANE_Option_Descriptor:
         desc_p = _lib.sane_get_option_descriptor(self._handle, option_num)
         if not desc_p:
-            raise ScanError(f"Option {option_num} not found")
+            raise scan_failure(
+                _log,
+                "Could not read the scanner settings",
+                detail=f"option descriptor {option_num} not found",
+            )
         return desc_p.contents
 
     def _read_constraint(self, desc: _SANE_Option_Descriptor) -> Any:
@@ -458,7 +509,11 @@ class _SaneDevice:
         self._build_option_map()
         option_num = self._option_map.get(name)
         if option_num is None:
-            raise ScanError(f"Unknown option: {name!r}")
+            raise scan_failure(
+                _log,
+                "The scanner does not support a required setting",
+                detail=f"unknown SANE option {name!r}",
+            )
 
         desc = self._get_descriptor(option_num)
         info = ctypes.c_int()
@@ -501,9 +556,18 @@ class _SaneDevice:
                 ctypes.byref(info),
             )
         else:
-            raise ScanError(f"Cannot set option {name!r} of type {desc.type}")
+            raise scan_failure(
+                _log,
+                "The scanner does not support a required setting",
+                detail=f"cannot set option {name!r} of type {desc.type}",
+            )
 
-        _check_status(status, f"set_option({name!r}, {value!r})")
+        label = _OPTION_LABELS.get(name, "scanner")
+        _check_status(
+            status,
+            f"Could not apply the {label} setting",
+            f"set_option({name!r}, {value!r})",
+        )
 
         if info.value & 0x04:  # SANE_INFO_RELOAD_OPTIONS
             self._option_map = None
@@ -512,7 +576,11 @@ class _SaneDevice:
         self._build_option_map()
         option_num = self._option_map.get(name)
         if option_num is None:
-            raise ScanError(f"Unknown option: {name!r}")
+            raise scan_failure(
+                _log,
+                "The scanner does not support a required setting",
+                detail=f"unknown SANE option {name!r}",
+            )
 
         desc = self._get_descriptor(option_num)
         info = ctypes.c_int()
@@ -526,7 +594,9 @@ class _SaneDevice:
                 buf,
                 ctypes.byref(info),
             )
-            _check_status(status, f"get_option({name!r})")
+            _check_status(
+                status, "Could not read the scanner settings", f"get_option({name!r})"
+            )
             return buf.value.decode("utf-8", errors="replace")
         elif desc.type in (_TYPE_INT, _TYPE_BOOL):
             val = ctypes.c_int()
@@ -537,7 +607,9 @@ class _SaneDevice:
                 ctypes.byref(val),
                 ctypes.byref(info),
             )
-            _check_status(status, f"get_option({name!r})")
+            _check_status(
+                status, "Could not read the scanner settings", f"get_option({name!r})"
+            )
             return val.value
         elif desc.type == _TYPE_FIXED:
             val = ctypes.c_int()
@@ -548,10 +620,16 @@ class _SaneDevice:
                 ctypes.byref(val),
                 ctypes.byref(info),
             )
-            _check_status(status, f"get_option({name!r})")
+            _check_status(
+                status, "Could not read the scanner settings", f"get_option({name!r})"
+            )
             return _fixed_to_float(val.value)
         else:
-            raise ScanError(f"Cannot get option {name!r} of type {desc.type}")
+            raise scan_failure(
+                _log,
+                "Could not read the scanner settings",
+                detail=f"cannot get option {name!r} of type {desc.type}",
+            )
 
     def start(self) -> int:
         return _lib.sane_start(self._handle)
@@ -559,7 +637,9 @@ class _SaneDevice:
     def get_parameters(self) -> Parameters:
         params = _SANE_Parameters()
         status = _lib.sane_get_parameters(self._handle, ctypes.byref(params))
-        _check_status(status, "sane_get_parameters")
+        _check_status(
+            status, "Could not read the scan parameters", "sane_get_parameters"
+        )
         return Parameters(
             format=params.format,
             last_frame=bool(params.last_frame),
@@ -746,9 +826,7 @@ def _read_defaults(sources: list[SourceInfo]) -> ScannerDefaults | None:
 def _scan_one_page(dev: _SaneDevice, progress=None) -> ScannedPage:
     status = dev.start()
     if status != _STATUS_GOOD:
-        if status == _STATUS_DEVICE_BUSY:
-            raise ScannerBusyError()
-        raise _status_error(status, "sane_start")
+        _check_status(status, "Could not start the scan", "sane_start")
 
     params = dev.get_parameters()
     width = params.pixels_per_line
@@ -776,7 +854,9 @@ def _scan_one_page(dev: _SaneDevice, progress=None) -> ScannedPage:
             # instead of EOF once all data has been delivered.
             break
         if st != _STATUS_GOOD:
-            raise _status_error(st, "sane_read")
+            raise _status_error(
+                st, "Scan failed while transferring the image", "sane_read"
+            )
 
     raw = b"".join(chunks)
 
@@ -786,7 +866,11 @@ def _scan_one_page(dev: _SaneDevice, progress=None) -> ScannedPage:
         height = params.lines if params.lines > 0 else 0
 
     if height == 0 or width == 0:
-        raise ScanError("Empty scan data")
+        raise scan_failure(
+            _log,
+            MSG_NO_IMAGE,
+            detail=f"empty scan data ({len(raw)} bytes, {params})",
+        )
 
     raw = raw[: height * params.bytes_per_line]
 
@@ -806,8 +890,10 @@ def _scan_one_page(dev: _SaneDevice, progress=None) -> ScannedPage:
         mode = ColorMode.BW
 
     else:
-        raise ScanError(
-            f"Unsupported SANE frame: format={params.format}, depth={depth}"
+        raise scan_failure(
+            _log,
+            "The scanner returned an unsupported image format",
+            detail=f"SANE frame format={params.format}, depth={depth}",
         )
 
     return ScannedPage(
@@ -899,7 +985,12 @@ class SaneBackend:
             # Already a typed scanlib error (busy/unavailable/…) — preserve it.
             raise
         except Exception as exc:
-            raise ScanError(f"Failed to open scanner {scanner.name!r}: {exc}") from exc
+            raise scan_failure(
+                _log,
+                "Could not open the scanner",
+                detail=f"sane_open({scanner.name!r}) failed: {exc!r}",
+                exc_info=exc,
+            ) from exc
         self._handles[scanner.name] = dev
 
         opts = _get_options(dev)
@@ -961,7 +1052,7 @@ class SaneBackend:
     ) -> Iterator[ScannedPage]:
         dev = self._handles.get(scanner.name)
         if dev is None:
-            raise ScanError("Scanner is not open")
+            raise ScanError(MSG_NOT_OPEN)
 
         try:
             # Set source first — some SANE backends reset mode/resolution
@@ -1013,8 +1104,17 @@ class SaneBackend:
                     # End of an automatic feeder run: no more documents / EOF.
                     if is_feeder and status in (_STATUS_NO_DOCS, _STATUS_EOF):
                         break
-                    if status in (_STATUS_CANCELLED, _STATUS_JAMMED):
-                        raise ScanAborted(f"Scan cancelled by device: {exc}") from exc
+                    if status == _STATUS_CANCELLED:
+                        raise scan_failure(
+                            _log,
+                            ScanAborted._DEFAULT,
+                            detail=f"cancelled by device: {exc.detail}",
+                            cls=ScanAborted,
+                        ) from exc
+                    if status == _STATUS_JAMMED:
+                        raise scan_failure(
+                            _log, MSG_PAPER_JAM, detail=exc.detail, cls=ScanAborted
+                        ) from exc
                     raise
 
                 yield page
@@ -1025,8 +1125,13 @@ class SaneBackend:
 
             if page_count == 0:
                 if is_feeder:
-                    raise FeederEmptyError("No documents in feeder")
-                raise ScanError("No pages were scanned")
+                    raise scan_failure(
+                        _log,
+                        FeederEmptyError._DEFAULT,
+                        detail="sane_start reported no documents",
+                        cls=FeederEmptyError,
+                    )
+                raise scan_failure(_log, MSG_NO_IMAGE, detail="no page was read")
 
             check_progress(options.progress, 100)
         except ScanAborted:
@@ -1034,7 +1139,13 @@ class SaneBackend:
         except ScanError:
             raise
         except Exception as exc:
-            raise ScanError(f"Scan failed: {exc}") from exc
+            raise scan_failure(
+                _log,
+                "Scan failed",
+                code=type(exc).__name__,
+                detail=f"unexpected error scanning on {scanner.name!r}: {exc!r}",
+                exc_info=exc,
+            ) from exc
         finally:
             if scan_started:
                 dev.cancel()

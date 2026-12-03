@@ -1020,3 +1020,109 @@ class TestBwToGray:
         w, h, bd, ct = struct.unpack(">IIBBBBB", png[16 : 16 + ihdr_len])[:4]
         assert bd == 1
         assert ct == 0
+
+
+class TestErrorReporting:
+    """Errors are short for the user; diagnostics go to .detail and the log."""
+
+    def _scanner(self, scan_pages=None, open_scanner=None):
+        def _no_scan(self, scanner, options):
+            return iter(())
+
+        backend = type(
+            "B",
+            (),
+            {
+                "open_scanner": open_scanner or (lambda self, s: None),
+                "close_scanner": lambda self, s: None,
+                "abort_scan": lambda self, s: None,
+                "scan_pages": scan_pages or _no_scan,
+            },
+        )()
+        return Scanner(
+            name="test", vendor=None, model=None, backend="sane", _backend_impl=backend
+        )
+
+    def test_scan_failure_format(self):
+        import logging
+
+        from scanlib._types import scan_failure
+
+        log = logging.getLogger("scanlib.test")
+        err = scan_failure(log, "Scan failed.", code="WIA 0x80004005", detail="raw")
+        assert type(err) is ScanError
+        assert str(err) == "Scan failed (WIA 0x80004005)."
+        assert err.detail == "raw"
+
+        err = scan_failure(log, "Plain message", cls=ScannerBusyError)
+        assert isinstance(err, ScannerBusyError)
+        assert str(err) == "Plain message."
+        assert err.detail is None
+
+    def test_scan_failure_logs_only_at_debug(self, caplog):
+        # A backend may catch and recover from the error, so creating it must
+        # not produce an ERROR record.
+        import logging
+
+        from scanlib._types import scan_failure
+
+        with caplog.at_level(logging.DEBUG, logger="scanlib"):
+            scan_failure(logging.getLogger("scanlib.test"), "X", detail="d")
+        assert [r.levelno for r in caplog.records] == [logging.DEBUG]
+
+    def test_scan_error_logged_once_with_detail(self, caplog):
+        import logging
+
+        from scanlib._types import scan_failure
+
+        def scan_pages(self, scanner, options):
+            raise scan_failure(
+                logging.getLogger("scanlib.test"),
+                "Scan failed",
+                code="SANE 4",
+                detail="sane_start: invalid argument",
+            )
+
+        s = self._scanner(scan_pages=scan_pages)
+        with s, caplog.at_level(logging.INFO, logger="scanlib"):
+            with pytest.raises(ScanError):
+                list(s.scan_pages())
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 1
+        assert "Scan failed (SANE 4)." in errors[0].getMessage()
+        assert "sane_start: invalid argument" in errors[0].getMessage()
+
+    @pytest.mark.parametrize(
+        "exc, level",
+        [
+            (ScanAborted(), "INFO"),
+            (ScannerBusyError(), "WARNING"),
+            (ScanError("boom."), "ERROR"),
+        ],
+    )
+    def test_open_failure_logged_by_kind(self, exc, level, caplog):
+        import logging
+
+        def open_scanner(self, scanner):
+            raise exc
+
+        s = self._scanner(open_scanner=open_scanner)
+        with caplog.at_level(logging.INFO, logger="scanlib"):
+            with pytest.raises(type(exc)):
+                s.open()
+        failures = [r for r in caplog.records if "failed" in r.getMessage()]
+        assert [r.levelname for r in failures] == [level]
+
+    def test_user_messages_fit_a_message_box(self):
+        from scanlib import _types
+        from scanlib._types import FeederEmptyError, ScannerUnavailableError
+
+        messages = [
+            ScanAborted._DEFAULT,
+            FeederEmptyError._DEFAULT,
+            ScannerBusyError._DEFAULT,
+            ScannerUnavailableError._DEFAULT,
+        ] + [v for k, v in vars(_types).items() if k.startswith("MSG_")]
+        for msg in messages:
+            assert len(msg) <= 100, msg
+            assert msg.endswith("."), msg

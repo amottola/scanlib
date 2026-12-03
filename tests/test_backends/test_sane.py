@@ -125,8 +125,13 @@ class TestSetOptionError:
             mock.patch.object(dev, "_get_descriptor", return_value=desc),
             mock.patch.object(_sane, "_lib", fake_lib),
         ):
-            with pytest.raises(ScanError, match=r"set_option\('resolution', 1200\)"):
+            with pytest.raises(ScanError) as exc_info:
                 dev.set_option("resolution", 1200)
+        # Short message for the user; the option and value go to .detail.
+        assert str(exc_info.value) == (
+            "Could not apply the resolution setting (SANE 4)."
+        )
+        assert "set_option('resolution', 1200)" in exc_info.value.detail
 
 
 class TestSaneBackend:

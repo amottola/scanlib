@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import math
 import queue
 import re
@@ -60,6 +61,11 @@ except ImportError:
 from .._types import (
     DISCOVERY_TIMEOUT,
     MM_PER_INCH,
+    MSG_COVER_OPEN,
+    MSG_NO_IMAGE,
+    MSG_NOT_OPEN,
+    MSG_PAPER_JAM,
+    MSG_WARMING_UP,
     ColorMode,
     FeederEmptyError,
     ScanArea,
@@ -74,8 +80,11 @@ from .._types import (
     ScanSource,
     SourceInfo,
     check_progress,
+    scan_failure,
     wait_or_cancel,
 )
+
+_log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # WIA property IDs
@@ -138,6 +147,16 @@ _WIA_UNAVAILABLE_ERRORS = frozenset({_WIA_ERROR_OFFLINE, _WIA_ERROR_DEVICE_COMM}
 _E_ABORT = -2147467260  # 0x80004004
 _WIA_ERROR_CANCELLED = -2147023673  # 0x800704C7 HRESULT_FROM_WIN32(ERROR_CANCELLED)
 _WIA_CANCEL_ERRORS = frozenset({_E_ABORT, _WIA_ERROR_CANCELLED})
+# Device conditions the user can fix, with a specific message instead of a
+# bare HRESULT (wia_lh.h / wiadef.h).
+_WIA_ERROR_WARMING_UP = -2145320953  # 0x80210007
+_WIA_ERROR_PAPER_JAM = -2145320958  # 0x80210002
+_WIA_ERROR_COVER_OPEN = -2145320938  # 0x80210016
+_WIA_USER_MESSAGES = {
+    _WIA_ERROR_PAPER_JAM: MSG_PAPER_JAM,
+    _WIA_ERROR_COVER_OPEN: MSG_COVER_OPEN,
+    _WIA_ERROR_WARMING_UP: MSG_WARMING_UP,
+}
 
 # Property attribute flags (from WiaDef.h)
 _WIA_PROP_RANGE = 0x10
@@ -662,18 +681,16 @@ else:
         return (None, None)
 
 
-def _describe_com_error(exc: BaseException) -> str:
-    """Render a COM error as ``HRESULT 0xHHHHHHHH: message`` for reports.
+def _hr_code(exc: BaseException) -> str | None:
+    """Short ``"WIA 0xHHHHHHHH"`` code for a COM error, or None.
 
-    comtypes' ``COMError`` stringifies as a raw ``(hresult, text, details)``
-    tuple with a signed decimal HRESULT and a localized message; the hex
-    form is what Microsoft's documentation and search results use.
+    comtypes' ``COMError`` carries a signed decimal HRESULT; the unsigned hex
+    form is what Microsoft documents and what support can search for.
     """
     hr = getattr(exc, "hresult", None)
     if not isinstance(hr, int):
-        return str(exc)
-    text = getattr(exc, "text", None) or ""
-    return f"HRESULT 0x{hr & 0xFFFFFFFF:08X}: {str(text).strip()}".rstrip(": ")
+        return None
+    return f"WIA 0x{hr & 0xFFFFFFFF:08X}"
 
 
 def _make_propspec(prop_id: int) -> _PROPSPEC:
@@ -1218,15 +1235,28 @@ class WiaBackend:
             root_item = dm.CreateDevice(0, scanner.id)
         except Exception as exc:
             hr = getattr(exc, "hresult", None)
+            detail = f"CreateDevice({scanner.id!r}) failed: {exc!r}"
             if hr in _WIA_BUSY_ERRORS:
-                raise ScannerBusyError() from exc
-            if hr in _WIA_UNAVAILABLE_ERRORS:
-                raise ScannerUnavailableError(
-                    f"Scanner {scanner.id!r} is unavailable — it may be "
-                    "offline, asleep, or disconnected. Check that it is powered "
-                    "on and reachable, then try again."
+                raise scan_failure(
+                    _log,
+                    ScannerBusyError._DEFAULT,
+                    detail=detail,
+                    cls=ScannerBusyError,
                 ) from exc
-            raise ScanError(f"Failed to open scanner {scanner.id!r}: {exc}") from exc
+            if hr in _WIA_UNAVAILABLE_ERRORS:
+                raise scan_failure(
+                    _log,
+                    ScannerUnavailableError._DEFAULT,
+                    detail=detail,
+                    cls=ScannerUnavailableError,
+                ) from exc
+            raise scan_failure(
+                _log,
+                "Could not open the scanner",
+                code=_hr_code(exc) or type(exc).__name__,
+                detail=detail,
+                exc_info=exc,
+            ) from exc
 
         # Read device-level properties from root item
         try:
@@ -1292,7 +1322,7 @@ class WiaBackend:
     ) -> list[ScannedPage]:
         items = self._handles.get(scanner.id)
         if items is None:
-            raise ScanError("Scanner is not open")
+            raise ScanError(MSG_NOT_OPEN)
 
         root_item, child_map, default_child = items
         source = options.source or ScanSource.FLATBED
@@ -1300,12 +1330,18 @@ class WiaBackend:
         # a feeder scan makes some drivers scan blanks from an empty feeder.
         child_item = child_map.get(source, default_child)
         if child_item is None:
-            raise ScanError("Scanner has no scan items")
+            raise scan_failure(
+                _log,
+                "The scanner does not offer any scan source",
+                detail=f"device {scanner.id!r} exposes no WIA child items",
+            )
 
         # Which step is running, so a generic HRESULT (e.g. E_FAIL) in the
         # error message says whether the driver rejected a setting or the
-        # transfer itself failed.
-        stage = "preparing the scan item"
+        # transfer itself failed.  *stage* is the short user-facing phrase;
+        # *stage_detail* records the exact values sent, for the log.
+        stage = "preparing the scanner"
+        stage_detail = f"source={source.value}"
         try:
             # Get property storage for the child item
             item_storage = child_item.QueryInterface(IWiaPropertyStorage)
@@ -1326,14 +1362,16 @@ class WiaBackend:
                     pass
 
             # Set resolution
-            stage = f"setting resolution to {options.dpi} dpi"
+            stage = "setting the resolution"
+            stage_detail = f"XRES/YRES={options.dpi}"
             _write_prop(item_storage, _WIA_IPS_XRES, options.dpi)
             _write_prop(item_storage, _WIA_IPS_YRES, options.dpi)
 
             # Set color mode
             wia_dt = _COLOR_TO_WIA_DATATYPE.get(options.color_mode)
             if wia_dt is not None:
-                stage = f"setting color mode to {options.color_mode.value}"
+                stage = "setting the color mode"
+                stage_detail = f"DATATYPE={wia_dt} ({options.color_mode.value})"
                 _write_prop(item_storage, _WIA_IPA_DATATYPE, wia_dt)
 
             # Set scan area (convert 1/10mm to pixels)
@@ -1344,9 +1382,11 @@ class WiaBackend:
                 y_px = int(sa.y * px_per_mm10)
                 width_px = int(sa.width * px_per_mm10)
                 height_px = int(sa.height * px_per_mm10)
-                stage = (
-                    f"setting scan area to {width_px}x{height_px} px "
-                    f"at ({x_px}, {y_px})"
+                stage = "setting the scan area"
+                stage_detail = (
+                    f"XPOS={x_px} YPOS={y_px} XEXTENT={width_px} "
+                    f"YEXTENT={height_px} at {options.dpi} dpi "
+                    f"(requested {sa})"
                 )
                 _write_prop(item_storage, _WIA_IPS_XPOS, x_px)
                 _write_prop(item_storage, _WIA_IPS_YPOS, y_px)
@@ -1354,17 +1394,20 @@ class WiaBackend:
                 _write_prop(item_storage, _WIA_IPS_YEXTENT, height_px)
 
             # Set format to BMP
-            stage = "setting transfer format to BMP"
+            stage = "setting the image format"
+            stage_detail = "FORMAT=WiaImgFmt_BMP"
             _write_prop_guid(item_storage, _WIA_IPA_FORMAT, _WIA_FORMAT_BMP)
 
             is_feeder = options.source == ScanSource.FEEDER
 
             # For feeder: scan all pages
             if is_feeder:
-                stage = "setting feeder page count"
+                stage = "setting the page count"
+                stage_detail = "PAGES=0 (all)"
                 _write_prop(item_storage, _WIA_IPS_PAGES, 0)
 
-            stage = "starting the transfer"
+            stage = "transferring the image"
+            stage_detail = f"IWiaTransfer::Download, source={source.value}"
             check_progress(options.progress, 0)
 
             # Get IWiaTransfer and run download
@@ -1379,27 +1422,60 @@ class WiaBackend:
                 except Exception as exc:
                     # Classify by HRESULT, never by message text.
                     hr = getattr(exc, "hresult", None)
+                    detail = f"Download failed on {scanner.id!r}: {exc!r}"
                     if callback._aborted or hr in _WIA_CANCEL_ERRORS:
-                        raise ScanAborted("Scan aborted") from exc
+                        raise scan_failure(
+                            _log,
+                            ScanAborted._DEFAULT,
+                            detail=detail,
+                            cls=ScanAborted,
+                        ) from exc
                     if hr in _WIA_BUSY_ERRORS:
-                        raise ScannerBusyError() from exc
+                        raise scan_failure(
+                            _log,
+                            ScannerBusyError._DEFAULT,
+                            detail=detail,
+                            cls=ScannerBusyError,
+                        ) from exc
                     if hr in _WIA_UNAVAILABLE_ERRORS:
-                        raise ScannerUnavailableError() from exc
+                        raise scan_failure(
+                            _log,
+                            ScannerUnavailableError._DEFAULT,
+                            detail=detail,
+                            cls=ScannerUnavailableError,
+                        ) from exc
                     if hr == _WIA_ERROR_PAPER_EMPTY:
                         # Feeder ran dry: empty from the start if nothing was
                         # scanned, otherwise the normal end of a feeder run.
                         if is_feeder and not all_pages and not callback.pages:
-                            raise FeederEmptyError("No documents in feeder") from exc
+                            raise scan_failure(
+                                _log,
+                                FeederEmptyError._DEFAULT,
+                                detail=detail,
+                                cls=FeederEmptyError,
+                            ) from exc
                         end_of_feeder = True
+                    elif hr in _WIA_USER_MESSAGES:
+                        raise scan_failure(
+                            _log, _WIA_USER_MESSAGES[hr], detail=detail
+                        ) from exc
                     elif not all_pages and not callback.pages:
                         # Unrecognised failure with nothing scanned — a real error.
-                        raise ScanError(
-                            "Scan failed during the transfer: "
-                            f"{_describe_com_error(exc)}"
+                        raise scan_failure(
+                            _log,
+                            f"Scan failed while {stage}",
+                            code=_hr_code(exc) or type(exc).__name__,
+                            detail=f"{stage_detail}; {detail}",
+                            exc_info=exc,
                         ) from exc
                     else:
                         # Unrecognised error after pages on a feeder — stop the
                         # run rather than risk looping on a repeating failure.
+                        _log.warning(
+                            "Feeder run stopped after %d page(s) by %r",
+                            len(all_pages) + len(callback.pages),
+                            exc,
+                        )
                         end_of_feeder = True
 
                 all_pages.extend(callback.pages)
@@ -1416,8 +1492,15 @@ class WiaBackend:
 
             if not all_pages:
                 if is_feeder:
-                    raise FeederEmptyError("No documents in feeder")
-                raise ScanError("No pages were scanned")
+                    raise scan_failure(
+                        _log,
+                        FeederEmptyError._DEFAULT,
+                        detail="feeder Download returned no page",
+                        cls=FeederEmptyError,
+                    )
+                raise scan_failure(
+                    _log, MSG_NO_IMAGE, detail="flatbed Download returned no page"
+                )
 
             check_progress(options.progress, 100)
             return all_pages
@@ -1425,6 +1508,10 @@ class WiaBackend:
         except (ScanAborted, ScanError, FeederEmptyError):
             raise
         except Exception as exc:
-            raise ScanError(
-                f"Scan failed while {stage}: {_describe_com_error(exc)}"
+            raise scan_failure(
+                _log,
+                f"Scan failed while {stage}",
+                code=_hr_code(exc) or type(exc).__name__,
+                detail=f"{stage_detail} on {scanner.id!r}: {exc!r}",
+                exc_info=exc,
             ) from exc

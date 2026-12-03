@@ -361,6 +361,41 @@ Because :class:`ScannerBusyError`, :class:`ScannerUnavailableError`, and
 ``except ScanError`` handlers keep working; catch them explicitly only when
 you want to react differently.
 
+Error messages and diagnostics
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``str(exc)`` is always a short English sentence meant to be shown to the
+user as is, for example in a message box.  It never contains device ids,
+URIs or raw driver output.  When a failure has no more specific
+explanation, the native error code is appended in parentheses so support
+can identify it:
+
+.. code-block:: text
+
+   Scan failed while setting the scan area (WIA 0x80004005).
+   The scanner rejected the scan settings (HTTP 400).
+   Could not apply the resolution setting (SANE 4).
+   Scan failed (ImageCapture -9923).
+
+The technical diagnostics (which device, the exact values sent to the
+driver, the driver's own message, an HTTP response body) are in
+:attr:`ScanLibError.detail`, which may be ``None``.  They are also logged
+through the standard :mod:`logging` module under the ``scanlib`` logger.
+A failure is logged once, when it leaves the library: ERROR (with
+traceback) for scan failures, WARNING for busy or unreachable scanners,
+and INFO for cancelled scans and empty feeders.  Opening and starting a
+scan are logged at INFO with the requested settings, and backend internals
+at DEBUG.  scanlib adds only a ``NullHandler``, so nothing is printed unless
+the application configures logging:
+
+.. code-block:: python
+
+   import logging
+
+   logging.basicConfig(filename="scan.log", level=logging.INFO)
+   # or route only scanlib's records:
+   logging.getLogger("scanlib").addHandler(logging.FileHandler("scan.log"))
+
 Thread Safety
 -------------
 

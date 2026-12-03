@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import enum
+import logging
 import struct
 import threading
 import zlib
@@ -11,8 +12,20 @@ from typing import Protocol
 # --- Exceptions ---
 
 
+_log = logging.getLogger("scanlib")
+
+
 class ScanLibError(Exception):
-    """Base exception for scanlib."""
+    """Base exception for scanlib.
+
+    ``str(exc)`` is a short, user-facing sentence suitable for a message box.
+    :attr:`detail` holds the technical diagnostics (device ids, values sent,
+    raw driver messages) when available; it is also written to the
+    ``scanlib`` logger.
+    """
+
+    #: Technical diagnostics for logs and "show details" UIs, or ``None``.
+    detail: str | None = None
 
 
 class NoScannerFoundError(ScanLibError):
@@ -26,6 +39,11 @@ class ScanError(ScanLibError):
 class ScanAborted(ScanLibError):
     """The scan was aborted before completion."""
 
+    _DEFAULT = "The scan was cancelled."
+
+    def __init__(self, message: str = _DEFAULT) -> None:
+        super().__init__(message)
+
 
 class BackendNotAvailableError(ScanLibError):
     """The scanning backend for this platform is not installed."""
@@ -34,14 +52,16 @@ class BackendNotAvailableError(ScanLibError):
 class FeederEmptyError(ScanError):
     """The document feeder has no pages to scan."""
 
+    _DEFAULT = "The document feeder is empty. Load the pages and try again."
+
+    def __init__(self, message: str = _DEFAULT) -> None:
+        super().__init__(message)
+
 
 class ScannerBusyError(ScanError):
     """The scanner is in use by another session or application."""
 
-    _DEFAULT = (
-        "Scanner is in use by another session or application. "
-        "Close it and try again."
-    )
+    _DEFAULT = "The scanner is in use by another application. Close it and try again."
 
     def __init__(self, message: str = _DEFAULT) -> None:
         super().__init__(message)
@@ -57,8 +77,8 @@ class ScannerUnavailableError(ScanError):
     """
 
     _DEFAULT = (
-        "Scanner is unavailable — it may be offline, asleep, or disconnected. "
-        "Check that it is powered on and reachable, then try again."
+        "The scanner is not responding. Check that it is turned on and "
+        "connected, then try again."
     )
 
     def __init__(self, message: str = _DEFAULT) -> None:
@@ -468,7 +488,14 @@ class Scanner:
             return self
         if self._backend_impl is None:
             raise ScanLibError("Scanner has no backend")
-        self._backend_impl.open_scanner(self)
+        _log.info(
+            "Opening scanner %r (id=%r, backend=%s)", self.name, self.id, self.backend
+        )
+        try:
+            self._backend_impl.open_scanner(self)
+        except Exception as exc:
+            log_failure(exc, f"Opening scanner {self.id!r}")
+            raise
         self._is_open = True
         return self
 
@@ -602,12 +629,35 @@ class Scanner:
     ) -> Iterator[ScannedPage]:
         """Generator that drives the backend and handles next_page."""
         self._abort_event.clear()
+        _log.info(
+            "Scanning on %r (id=%r, backend=%s): source=%s dpi=%d color=%s area=%s",
+            self.name,
+            self.id,
+            self.backend,
+            source.value if source is not None else None,
+            options.dpi,
+            options.color_mode.value,
+            options.scan_area,
+        )
+        try:
+            yield from self._drive_backend(options, source, next_page)
+        except Exception as exc:
+            log_failure(exc, f"Scanning on {self.id!r}")
+            raise
+
+    def _drive_backend(
+        self,
+        options: ScanOptions,
+        source: ScanSource | None,
+        next_page: Callable[[int], bool] | None,
+    ) -> Iterator[ScannedPage]:
+        """Drive the backend's scan rounds and handle *next_page*."""
         is_feeder = source == ScanSource.FEEDER
         page_count = 0
         while True:
             for page in self._backend_impl.scan_pages(self, options):
                 if self._abort_event.is_set():
-                    raise ScanAborted("Scan aborted")
+                    raise ScanAborted()
                 # Normalise to the requested color mode: scanners may
                 # return a richer mode than asked for (e.g. RGB when
                 # grayscale was requested), so down-convert here once for
@@ -755,10 +805,81 @@ def normalize_resolutions(resolutions: list[int]) -> list[int]:
     return snapped or resolutions
 
 
+def scan_failure(
+    log: logging.Logger,
+    message: str,
+    *,
+    code: str | None = None,
+    detail: str | None = None,
+    cls: type[ScanLibError] = ScanError,
+    exc_info: BaseException | None = None,
+) -> ScanLibError:
+    """Build a short, user-facing exception carrying technical detail.
+
+    Backends route every error through this helper so error messages follow
+    one format and stay short enough for a message box:
+
+    * one sentence (two at most), ending with a period;
+    * no device ids, URIs, raw driver dumps, or setting values;
+    * for generic failures only, the native error *code* in parentheses
+      before the final period — ``"Scan failed while setting the scan area
+      (WIA 0x80004005)."`` — so support can identify it.
+
+    Everything needed to diagnose the failure (which device, the exact
+    values sent, the driver's raw message, an HTTP response body) goes in
+    *detail*, stored on the exception's :attr:`~ScanLibError.detail`.
+
+    The error is logged here only at DEBUG level, because a backend may
+    catch and recover from it.  It is logged at its real level (see
+    :func:`log_failure`) once, when it leaves the library.  Return the
+    exception so callers write ``raise scan_failure(...) from exc``.
+    """
+    text = message.rstrip(".")
+    if code:
+        text += f" ({code})"
+    text += "."
+    err = cls(text)
+    err.detail = detail
+    log.debug("%s Detail: %s", text, detail, exc_info=exc_info)
+    return err
+
+
+def log_failure(exc: BaseException, action: str) -> None:
+    """Log *exc* as it leaves the library, at a level matching its kind.
+
+    Routine outcomes (cancelled scan, empty feeder) are INFO, conditions the
+    user can fix (busy, unreachable) are WARNING, and everything else is
+    ERROR with the traceback, so the log holds the full diagnosis behind
+    the short message shown to the user.
+    """
+    if isinstance(exc, (ScanAborted, FeederEmptyError)):
+        level, exc_info = logging.INFO, None
+    elif isinstance(exc, (ScannerBusyError, ScannerUnavailableError)):
+        level, exc_info = logging.WARNING, None
+    else:
+        level, exc_info = logging.ERROR, exc
+    detail = getattr(exc, "detail", None)
+    if detail:
+        _log.log(
+            level, "%s failed: %s Detail: %s", action, exc, detail, exc_info=exc_info
+        )
+    else:
+        _log.log(level, "%s failed: %s", action, exc, exc_info=exc_info)
+
+
+# Common user-facing messages shared by the backends.
+MSG_NOT_OPEN = "The scanner is not open."
+MSG_NO_IMAGE = "The scanner did not return an image. Please try again."
+MSG_PAPER_JAM = "The paper is jammed in the scanner. Clear the jam and try again."
+MSG_COVER_OPEN = "The scanner cover is open. Close it and try again."
+MSG_WARMING_UP = "The scanner is warming up. Wait a moment and try again."
+MSG_ACCESS_DENIED = "Access to the scanner was denied. Check your permissions."
+
+
 def check_progress(progress: Callable[[int], bool] | None, percent: int) -> None:
     """Call the progress callback; raise ScanAborted if it returns False."""
     if progress is not None and progress(percent) is False:
-        raise ScanAborted("Scan aborted")
+        raise ScanAborted()
 
 
 def wait_or_cancel(

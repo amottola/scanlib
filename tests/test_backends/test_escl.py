@@ -77,18 +77,20 @@ class TestHttpErrorDetail:
         fake = _FakeConn(400, b"Unsupported\n  XResolution")
         monkeypatch.setattr(conn, "_connect", lambda: fake)
 
-        with pytest.raises(
-            ScanError, match="ScanJobs POST returned 400: Unsupported XResolution"
-        ):
+        with pytest.raises(ScanError) as exc_info:
             conn.create_job("<xml/>", retries=1, delay=0)
+        assert str(exc_info.value) == (
+            "The scanner rejected the scan settings (HTTP 400)."
+        )
+        assert "Unsupported XResolution" in exc_info.value.detail
 
     def test_error_detail_empty_and_truncated(self):
         from scanlib.backends._escl import _error_detail
 
         assert _error_detail(b"") == ""
         assert _error_detail(b"   ") == ""
-        assert _error_detail(b"x" * 500) == ": " + "x" * 200
-        assert _error_detail(b"\xff\xfebad") == ": \ufffd\ufffdbad"
+        assert _error_detail(b"x" * 500) == "x" * 200
+        assert _error_detail(b"\xff\xfebad") == "\ufffd\ufffdbad"
 
 
 class TestOpenUnavailable:

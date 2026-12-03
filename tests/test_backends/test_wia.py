@@ -311,13 +311,11 @@ class TestScanErrorStage:
         }
         return backend, scanner
 
-    def test_describe_com_error_formats_hex(self):
-        from scanlib.backends._wia import _describe_com_error
+    def test_hr_code_formats_hex(self):
+        from scanlib.backends._wia import _hr_code
 
-        assert _describe_com_error(self._com_error()) == (
-            "HRESULT 0x80004005: Unspecified error"
-        )
-        assert _describe_com_error(ValueError("boom")) == "boom"
+        assert _hr_code(self._com_error()) == "WIA 0x80004005"
+        assert _hr_code(ValueError("boom")) is None
 
     def test_transfer_failure_names_transfer(self, monkeypatch):
         from scanlib.backends import _wia
@@ -333,10 +331,34 @@ class TestScanErrorStage:
         fake_cb = mock.MagicMock(pages=[], _aborted=False)
         monkeypatch.setattr(_wia, "_TransferCallback", lambda *a, **k: fake_cb)
 
-        with pytest.raises(ScanError, match="during the transfer: HRESULT 0x80004005"):
+        with pytest.raises(ScanError) as exc_info:
             backend._scan_pages_impl(scanner, ScanOptions(source=ScanSource.FLATBED))
+        assert str(exc_info.value) == (
+            "Scan failed while transferring the image (WIA 0x80004005)."
+        )
 
-    def test_property_failure_names_setting(self, monkeypatch):
+    def test_paper_jam_has_specific_message(self, monkeypatch):
+        from scanlib._types import MSG_PAPER_JAM
+        from scanlib.backends import _wia
+        from scanlib.backends._wia import IWiaTransfer
+
+        jam = Exception("jam")
+        jam.hresult = _wia._WIA_ERROR_PAPER_JAM
+        transfer = mock.MagicMock()
+        transfer.Download.side_effect = jam
+        item = mock.MagicMock()
+        item.QueryInterface.side_effect = lambda iface: (
+            transfer if iface is IWiaTransfer else mock.MagicMock()
+        )
+        backend, scanner = self._backend_with_item(item)
+        fake_cb = mock.MagicMock(pages=[], _aborted=False)
+        monkeypatch.setattr(_wia, "_TransferCallback", lambda *a, **k: fake_cb)
+
+        with pytest.raises(ScanError) as exc_info:
+            backend._scan_pages_impl(scanner, ScanOptions(source=ScanSource.FLATBED))
+        assert str(exc_info.value) == MSG_PAPER_JAM
+
+    def test_property_failure_names_setting(self, monkeypatch, caplog):
         from scanlib.backends import _wia
 
         item = mock.MagicMock()
@@ -354,10 +376,14 @@ class TestScanErrorStage:
             source=ScanSource.FLATBED,
             scan_area=ScanArea(0, 0, 2100, 2970),
         )
-        with pytest.raises(
-            ScanError, match=r"while setting scan area to 2480x3507 px at \(0, 0\)"
-        ):
-            backend._scan_pages_impl(scanner, options)
+        with caplog.at_level("ERROR", logger="scanlib"):
+            with pytest.raises(ScanError) as exc_info:
+                backend._scan_pages_impl(scanner, options)
+        # Short message for the user; exact values only in the log.
+        assert str(exc_info.value) == (
+            "Scan failed while setting the scan area (WIA 0x80004005)."
+        )
+        assert "XEXTENT=2480 YEXTENT=3507" in caplog.text
 
 
 class TestReadWiaMaxScanArea:

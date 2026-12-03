@@ -4,6 +4,10 @@ Command-Line Interface
 scanlib installs a ``scanlib`` command for scanning from the shell.
 It can also be invoked as ``python3 -m scanlib``.
 
+Errors are printed as a short message.  Pass ``-v`` before the command
+(``scanlib -v scan ...``) to log diagnostics to stderr, or ``-vv`` to
+include debug output.
+
 Listing Scanners
 ----------------
 

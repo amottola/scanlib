@@ -58,6 +58,7 @@ Exceptions
 ----------
 
 .. autoclass:: scanlib.ScanLibError
+   :members: detail
 
 .. autoclass:: scanlib.ScanError
 

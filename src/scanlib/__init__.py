@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import threading
@@ -9,6 +10,10 @@ from collections.abc import Iterator
 from importlib.metadata import version
 
 __version__ = version("scanlib")
+
+# Library convention: emit nothing unless the application configures logging.
+# Detailed error diagnostics are logged under the "scanlib" logger hierarchy.
+logging.getLogger("scanlib").addHandler(logging.NullHandler())
 
 from ._types import (
     DISCOVERY_TIMEOUT,
@@ -34,6 +39,7 @@ from ._types import (
     ScannedPage,
     SourceInfo,
     build_pdf,
+    log_failure,
 )
 
 __all__ = [
@@ -283,7 +289,11 @@ def list_scanners(
        Set ``SCANLIB_ESCL=1`` to discover network scanners over eSCL
        instead, which needs no run loop and works headless.
     """
-    return _get_backend().list_scanners(timeout=timeout, cancel=cancel)
+    try:
+        return _get_backend().list_scanners(timeout=timeout, cancel=cancel)
+    except Exception as exc:
+        log_failure(exc, "Listing scanners")
+        raise
 
 
 def open_scanner(scanner_id: str) -> Scanner:

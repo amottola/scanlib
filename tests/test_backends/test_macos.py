@@ -155,12 +155,15 @@ class TestCollectScanRounds:
             )
 
     def test_feeder_real_error_first_round_raises(self, monkeypatch):
-        with pytest.raises(ScanError, match="Communication failure"):
+        with pytest.raises(ScanError) as exc_info:
             self._run(
                 monkeypatch,
                 [{"pages": [], "error": "Communication failure"}],
                 ScanSource.FEEDER,
             )
+        # Short message for the user; the raw ImageCaptureCore error is detail.
+        assert str(exc_info.value) == "Scan failed."
+        assert "Communication failure" in exc_info.value.detail
 
     def test_flatbed_scans_single_round(self, monkeypatch):
         # Even with more rounds scripted, flatbed stops after one page.
@@ -174,7 +177,7 @@ class TestCollectScanRounds:
     def test_flatbed_no_data_raises_scan_error(self, monkeypatch):
         # A flatbed round that yields no image data is a failure, not an
         # empty feeder.
-        with pytest.raises(ScanError, match="no image data"):
+        with pytest.raises(ScanError, match="did not return an image"):
             self._run(monkeypatch, [{"pages": []}], ScanSource.FLATBED)
 
 

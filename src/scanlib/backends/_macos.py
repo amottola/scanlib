@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -18,6 +19,8 @@ from Foundation import (
 from .._types import (
     DISCOVERY_TIMEOUT,
     MM_PER_INCH,
+    MSG_NO_IMAGE,
+    MSG_NOT_OPEN,
     ColorMode,
     normalize_resolutions,
     FeederEmptyError,
@@ -34,8 +37,17 @@ from .._types import (
     ScanSource,
     SourceInfo,
     check_progress,
+    scan_failure,
     wait_or_cancel,
 )
+
+_log = logging.getLogger(__name__)
+
+
+def _icc_code(code: int | None) -> str | None:
+    """Short ``"ImageCapture -9923"`` code for an ICReturnCode, or None."""
+    return f"ImageCapture {code}" if code is not None else None
+
 
 _ICC_SOURCE_MAP = {
     ImageCaptureCore.ICScannerFunctionalUnitTypeFlatbed: ScanSource.FLATBED,
@@ -850,7 +862,12 @@ class MacOSBackend:
     def _open_scanner_impl(self, scanner: Scanner) -> None:
         device = self._devices.get(scanner.id)
         if device is None:
-            raise ScanError(f"Scanner {scanner.id!r} not found")
+            raise scan_failure(
+                _log,
+                ScannerUnavailableError._DEFAULT,
+                detail=f"device {scanner.id!r} is no longer listed by ImageCaptureCore",
+                cls=ScannerUnavailableError,
+            )
 
         # Retry opening the session.  Network scanners may refuse if the
         # previous session close hasn't fully propagated yet.
@@ -881,22 +898,35 @@ class MacOSBackend:
             time.sleep(2.0)
 
         if last_error:
+            detail = f"requestOpenSession on {scanner.id!r} failed: {last_error}"
             if last_error_code in _BUSY_ERROR_CODES:
-                raise ScannerBusyError(
-                    f"Scanner {scanner.name!r} is in use by another application "
-                    "or host (e.g. Image Capture, Preview, or a vendor tool). "
-                    "Close it and try again."
+                raise scan_failure(
+                    _log,
+                    ScannerBusyError._DEFAULT,
+                    detail=detail,
+                    cls=ScannerBusyError,
                 )
             if last_error_code in _UNAVAILABLE_ERROR_CODES:
-                raise ScannerUnavailableError(
-                    f"Scanner {scanner.name!r} is unavailable — it may be "
-                    "offline, asleep, or disconnected. Check that it is powered "
-                    "on and reachable, then try again."
+                raise scan_failure(
+                    _log,
+                    ScannerUnavailableError._DEFAULT,
+                    detail=detail,
+                    cls=ScannerUnavailableError,
                 )
-            raise ScanError(f"Failed to open device session: {last_error}")
+            raise scan_failure(
+                _log,
+                "Could not open the scanner",
+                code=_icc_code(last_error_code),
+                detail=detail,
+            )
 
         if scan_delegate is None or not scan_delegate.session_open:
-            raise ScanError("Timed out waiting for device session to open")
+            raise scan_failure(
+                _log,
+                ScannerUnavailableError._DEFAULT,
+                detail=f"timed out waiting for a session on {scanner.id!r}",
+                cls=ScannerUnavailableError,
+            )
 
         # Wait for functional unit types to become available (up to 5s).
         self._wait_for(device.availableFunctionalUnitTypes, timeout=5.0)
@@ -1006,11 +1036,8 @@ class MacOSBackend:
         self, scanner: Scanner, options: ScanOptions
     ) -> list[ScannedPage]:
         device = self._devices.get(scanner.id)
-        if device is None:
-            raise ScanError("Scanner is not open")
-
-        if scanner.id not in self._open_sessions:
-            raise ScanError("Scanner is not open")
+        if device is None or scanner.id not in self._open_sessions:
+            raise ScanError(MSG_NOT_OPEN)
 
         # Create a fresh delegate for each scan.
         scan_delegate = self._on_main(lambda: _ScanDelegate.alloc().init())
@@ -1096,7 +1123,13 @@ class MacOSBackend:
         except (ScanError, ScanAborted):
             raise
         except Exception as exc:
-            raise ScanError(f"Scan failed: {exc}") from exc
+            raise scan_failure(
+                _log,
+                "Scan failed",
+                code=type(exc).__name__,
+                detail=f"unexpected error scanning on {scanner.id!r}: {exc!r}",
+                exc_info=exc,
+            ) from exc
 
     def _collect_scan_rounds(
         self,
@@ -1139,11 +1172,11 @@ class MacOSBackend:
             while not scan_delegate._scan_done.wait(timeout=0.25):
                 if scanner._abort_event.is_set():
                     self._on_main(device.cancelScan)
-                    raise ScanAborted("Scan aborted")
+                    raise ScanAborted()
 
             if scan_delegate._aborted:
                 self._on_main(device.cancelScan)
-                raise ScanAborted("Scan aborted by user")
+                raise ScanAborted()
 
             # Flush the last (or only) page and collect this round's pages
             # *before* interpreting any completion error: a feeder's final
@@ -1164,9 +1197,13 @@ class MacOSBackend:
                 )
 
             if scan_delegate.error:
+                detail = (
+                    f"requestScan on {scanner.id!r} completed with error: "
+                    f"{scan_delegate.error}"
+                )
                 if scan_delegate.error_code in _CANCEL_ERROR_CODES:
-                    raise ScanAborted(
-                        f"Scan cancelled by device: {scan_delegate.error}"
+                    raise scan_failure(
+                        _log, ScanAborted._DEFAULT, detail=detail, cls=ScanAborted
                     )
                 # ImageCaptureCore has no "feeder empty" code, so the pass
                 # after the last sheet surfaces as a generic, vendor-specific
@@ -1174,8 +1211,14 @@ class MacOSBackend:
                 # is the normal end-of-feeder signal, not a failure — stop and
                 # return what we scanned instead of discarding it.
                 if is_feeder and all_pages:
+                    _log.debug("Feeder run ended: %s", detail)
                     break
-                raise ScanError(f"Scan failed: {scan_delegate.error}")
+                raise scan_failure(
+                    _log,
+                    "Scan failed",
+                    code=_icc_code(scan_delegate.error_code),
+                    detail=detail,
+                )
 
             if not new_pages:
                 # An empty pass ends a feeder run once pages exist; otherwise
@@ -1183,8 +1226,15 @@ class MacOSBackend:
                 if is_feeder:
                     if all_pages:
                         break
-                    raise FeederEmptyError("No documents in feeder")
-                raise ScanError("Scan completed but no image data was received")
+                    raise scan_failure(
+                        _log,
+                        FeederEmptyError._DEFAULT,
+                        detail="first feeder pass returned no page",
+                        cls=FeederEmptyError,
+                    )
+                raise scan_failure(
+                    _log, MSG_NO_IMAGE, detail="requestScan returned no image data"
+                )
 
             if not is_feeder:
                 break

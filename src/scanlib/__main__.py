@@ -10,6 +10,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 import threading
 
@@ -371,6 +372,13 @@ def main() -> None:
         description="Scan documents from the command line.",
     )
     parser.add_argument("--version", action="version", version=f"scanlib {__version__}")
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="count",
+        default=0,
+        help="Log diagnostics to stderr (-v: info, -vv: debug)",
+    )
     subparsers = parser.add_subparsers(dest="command")
 
     # --- list ---
@@ -465,6 +473,13 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    if args.verbose:
+        logging.basicConfig(
+            level=logging.DEBUG if args.verbose > 1 else logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            stream=sys.stderr,
+        )
+
     if args.command is None:
         parser.print_help()
         sys.exit(0)
@@ -483,6 +498,8 @@ def main() -> None:
         sys.exit(130)
     except ScanLibError as exc:
         _err(f"Error: {exc}")
+        if exc.detail and not args.verbose:
+            _err("Run with -v for details.")
         sys.exit(1)
 
 

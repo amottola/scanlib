@@ -2,18 +2,39 @@
 
 ## Unreleased
 
-### Bug fixes
+### New features
 
-- **WIA scan errors now say which step failed.** A generic driver error such as
-  `E_FAIL` used to surface as an opaque `Scan failed: (-2147467259, ...)` tuple,
-  with no way to tell whether the driver rejected a setting or the transfer
-  itself failed. The message now names the step (e.g. `while setting scan area
-  to 2480x3507 px at (0, 0)` or `during the transfer`) and shows the HRESULT in
-  hex (`HRESULT 0x80004005: ...`).
-- **SANE and eSCL scan errors carry more detail.** A rejected SANE option now
-  names the value as well as the option (`set_option('resolution', 1200)`),
-  and eSCL HTTP errors (`ScanJobs`, `NextDocument`, `ScannerCapabilities`)
-  include the scanner's explanation from the response body.
+- **Short, consistent error messages, with diagnostics in `detail` and the
+  log.** Every backend now raises errors whose message is one short sentence
+  suitable for a message box, with no device ids, URIs or raw driver dumps.
+  Generic failures say which step failed and end with the native code in
+  parentheses, e.g. `Scan failed while setting the scan area (WIA
+  0x80004005).`, `The scanner rejected the scan settings (HTTP 400).`,
+  `Could not apply the resolution setting (SANE 4).` Busy, unreachable,
+  empty-feeder, cancelled, paper-jam, cover-open and warming-up conditions
+  use fixed, actionable sentences.
+- **`ScanLibError.detail`** holds the technical diagnostics (device, exact
+  values sent, driver message, HTTP response body), or `None`.
+- **Logging.** scanlib logs through the standard `logging` module under the
+  `scanlib` logger (with only a `NullHandler` installed by default). Each
+  failure is logged once, as it leaves the library: ERROR with traceback
+  for scan failures, WARNING for busy/unreachable scanners, INFO for
+  cancelled scans and empty feeders. Opening a scanner and starting a scan
+  are logged at INFO with the requested settings.
+- **CLI `-v`/`-vv`** logs diagnostics to stderr.
+
+### Behavior changes
+
+- Error message texts changed (see above). Code that matched on message
+  text should match on the exception class instead, or read `detail`.
+- WIA: a paper jam, open cover or warming-up scanner now raises `ScanError`
+  with a specific message. Previously a jam partway through a feeder run
+  ended the run quietly and returned the pages already scanned.
+- macOS: opening a scanner that ImageCaptureCore no longer lists, or whose
+  session never opens, now raises `ScannerUnavailableError` (a `ScanError`
+  subclass) instead of a plain `ScanError`.
+- eSCL: a network error while creating a scan job raises
+  `ScannerUnavailableError`.
 
 ## 1.3.2
 
