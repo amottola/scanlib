@@ -358,7 +358,7 @@ class TestScanErrorStage:
             backend._scan_pages_impl(scanner, ScanOptions(source=ScanSource.FLATBED))
         assert str(exc_info.value) == MSG_PAPER_JAM
 
-    def test_property_failure_names_setting(self, monkeypatch, caplog):
+    def test_property_failure_names_setting(self, monkeypatch):
         from scanlib.backends import _wia
 
         item = mock.MagicMock()
@@ -376,14 +376,15 @@ class TestScanErrorStage:
             source=ScanSource.FLATBED,
             scan_area=ScanArea(0, 0, 2100, 2970),
         )
-        with caplog.at_level("ERROR", logger="scanlib"):
-            with pytest.raises(ScanError) as exc_info:
-                backend._scan_pages_impl(scanner, options)
-        # Short message for the user; exact values only in the log.
+        with pytest.raises(ScanError) as exc_info:
+            backend._scan_pages_impl(scanner, options)
+        # Short message for the user; the exact values go to .detail (which
+        # Scanner.scan_pages logs at ERROR when the error leaves the library —
+        # the backend itself only logs at DEBUG).
         assert str(exc_info.value) == (
             "Scan failed while setting the scan area (WIA 0x80004005)."
         )
-        assert "XEXTENT=2480 YEXTENT=3507" in caplog.text
+        assert "XEXTENT=2480 YEXTENT=3507" in exc_info.value.detail
 
 
 class TestReadWiaMaxScanArea:
