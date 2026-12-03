@@ -1115,9 +1115,14 @@ class TestErrorReporting:
 
     def test_user_messages_fit_a_message_box(self):
         from scanlib import _types
-        from scanlib._types import FeederEmptyError, ScannerUnavailableError
+        from scanlib._types import (
+            FeederEmptyError,
+            MainThreadUnavailableError,
+            ScannerUnavailableError,
+        )
 
         messages = [
+            MainThreadUnavailableError._DEFAULT,
             ScanAborted._DEFAULT,
             FeederEmptyError._DEFAULT,
             ScannerBusyError._DEFAULT,

@@ -104,11 +104,13 @@ class MainThreadUnavailableError(ScanLibError):
     eSCL backend, which needs no run loop at all.
     """
 
-    _DEFAULT = (
-        "Timed out waiting for the macOS main thread. ImageCaptureCore "
-        "delivers its callbacks there, so the main thread must be running "
-        "an NSRunLoop. Run one, or set SCANLIB_ESCL=1 to use the eSCL "
-        "backend, which does not need a run loop."
+    _DEFAULT = "Timed out waiting for the macOS main thread to respond."
+
+    #: Developer guidance attached as :attr:`detail` when raised.
+    _GUIDANCE = (
+        "ImageCaptureCore delivers its callbacks to the main thread, so the "
+        "main thread must be running an NSRunLoop. Run one, or set "
+        "SCANLIB_ESCL=1 to use the eSCL backend, which does not need a run loop."
     )
 
     def __init__(self, message: str = _DEFAULT) -> None:

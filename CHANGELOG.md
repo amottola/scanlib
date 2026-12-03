@@ -27,6 +27,9 @@
 
 - Error message texts changed (see above). Code that matched on message
   text should match on the exception class instead, or read `detail`.
+- `MainThreadUnavailableError` (new in 1.3.2) now has a short message; the
+  guidance about running an `NSRunLoop` or setting `SCANLIB_ESCL=1` moved to
+  its `detail` and the log.
 - WIA: a paper jam, open cover or warming-up scanner now raises `ScanError`
   with a specific message. Previously a jam partway through a feeder run
   ended the run quietly and returned the pages already scanned.

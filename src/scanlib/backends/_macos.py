@@ -44,6 +44,20 @@ from .._types import (
 _log = logging.getLogger(__name__)
 
 
+def _main_thread_unavailable(func, timeout) -> MainThreadUnavailableError:
+    """Build the error for a main-thread dispatch that never completed."""
+    name = getattr(func, "__qualname__", None) or repr(func)
+    return scan_failure(
+        _log,
+        MainThreadUnavailableError._DEFAULT,
+        detail=(
+            f"{name} was not run by the main thread within {timeout}s. "
+            f"{MainThreadUnavailableError._GUIDANCE}"
+        ),
+        cls=MainThreadUnavailableError,
+    )
+
+
 def _icc_code(code: int | None) -> str | None:
     """Short ``"ImageCapture -9923"`` code for an ICReturnCode, or None."""
     return f"ImageCapture {code}" if code is not None else None
@@ -633,8 +647,13 @@ class MacOSBackend:
             # hand the invoker over to be kept alive until it fires.
             _abandoned_invokers.add(invoker)
             if cancel is not None and cancel.is_set():
-                raise ScanAborted("Cancelled while waiting for the main thread")
-            raise MainThreadUnavailableError()
+                raise scan_failure(
+                    _log,
+                    ScanAborted._DEFAULT,
+                    detail="cancelled while waiting for the main thread",
+                    cls=ScanAborted,
+                )
+            raise _main_thread_unavailable(func, timeout)
 
         if invoker.error is not None:
             raise invoker.error
@@ -695,8 +714,13 @@ class MacOSBackend:
 
         if not finished:
             if cancel is not None and cancel.is_set():
-                raise ScanAborted("Cancelled")
-            raise MainThreadUnavailableError()
+                raise scan_failure(
+                    _log,
+                    ScanAborted._DEFAULT,
+                    detail="cancelled while waiting for a dispatched call",
+                    cls=ScanAborted,
+                )
+            raise _main_thread_unavailable(func, wait_timeout)
 
         if "error" in box:
             raise box["error"]
