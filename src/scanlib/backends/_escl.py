@@ -112,6 +112,17 @@ _SOURCE_TO_ESCL = {
 # ---------------------------------------------------------------------------
 
 
+def _error_detail(body: bytes, limit: int = 200) -> str:
+    """Return ``": <text>"`` from an HTTP error body, or ``""`` if empty.
+
+    Error responses are usually short text or XML explaining the failure;
+    decode leniently and truncate so a binary or huge body can't flood the
+    message.
+    """
+    text = " ".join(body[:limit].decode("utf-8", errors="replace").split())
+    return f": {text}" if text else ""
+
+
 class _EsclConnection:
     """HTTP(S) connection to an eSCL scanner."""
 
@@ -143,7 +154,9 @@ class _EsclConnection:
         resp = conn.getresponse()
         body = resp.read()
         if resp.status != 200:
-            raise ScanError(f"ScannerCapabilities returned {resp.status}: {body[:200]}")
+            raise ScanError(
+                f"ScannerCapabilities returned {resp.status}{_error_detail(body)}"
+            )
         return ET.fromstring(body)
 
     def get_status(self) -> str:
@@ -218,7 +231,7 @@ class _EsclConnection:
                 headers={"Content-Type": "text/xml"},
             )
             resp = conn.getresponse()
-            resp.read()  # drain body
+            body = resp.read()
             if resp.status in (409, 503):
                 if attempt < retries - 1:
                     # Try cancelling any stale jobs before retrying
@@ -237,7 +250,11 @@ class _EsclConnection:
                     f"application; still not ready after {retries} attempts."
                 )
             if resp.status not in (200, 201):
-                raise ScanError(f"ScanJobs POST returned {resp.status}")
+                # Scanners usually say *why* they rejected the settings
+                # (e.g. an unsupported resolution) in the response body.
+                raise ScanError(
+                    f"ScanJobs POST returned {resp.status}" f"{_error_detail(body)}"
+                )
             break
 
         location = resp.getheader("Location")
@@ -262,7 +279,7 @@ class _EsclConnection:
         if resp.status == 404:
             return None  # no more pages
         if resp.status != 200:
-            raise ScanError(f"NextDocument returned {resp.status}")
+            raise ScanError(f"NextDocument returned {resp.status}{_error_detail(body)}")
         content_type = resp.getheader("Content-Type", "image/jpeg")
         return body, content_type
 

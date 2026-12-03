@@ -503,7 +503,7 @@ class _SaneDevice:
         else:
             raise ScanError(f"Cannot set option {name!r} of type {desc.type}")
 
-        _check_status(status, f"set_option({name!r})")
+        _check_status(status, f"set_option({name!r}, {value!r})")
 
         if info.value & 0x04:  # SANE_INFO_RELOAD_OPTIONS
             self._option_map = None

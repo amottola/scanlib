@@ -10,6 +10,10 @@
   itself failed. The message now names the step (e.g. `while setting scan area
   to 2480x3507 px at (0, 0)` or `during the transfer`) and shows the HRESULT in
   hex (`HRESULT 0x80004005: ...`).
+- **SANE and eSCL scan errors carry more detail.** A rejected SANE option now
+  names the value as well as the option (`set_option('resolution', 1200)`),
+  and eSCL HTTP errors (`ScanJobs`, `NextDocument`, `ScannerCapabilities`)
+  include the scanner's explanation from the response body.
 
 ## 1.3.2
 

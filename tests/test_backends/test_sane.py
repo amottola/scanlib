@@ -110,6 +110,25 @@ class TestCheckStatus:
         assert not isinstance(exc_info.value, ScannerUnavailableError)
 
 
+class TestSetOptionError:
+    def test_rejected_value_is_named_in_error(self):
+        # A driver that rejects a value must say which option *and* value,
+        # so a generic "invalid argument" points at the offending setting.
+        from scanlib.backends import _sane
+
+        dev = _sane._SaneDevice(handle=object())
+        dev._option_map = {"resolution": 3}
+        desc = SimpleNamespace(type=_sane._TYPE_INT, size=4)
+        fake_lib = mock.MagicMock()
+        fake_lib.sane_control_option.return_value = _sane._STATUS_INVAL
+        with (
+            mock.patch.object(dev, "_get_descriptor", return_value=desc),
+            mock.patch.object(_sane, "_lib", fake_lib),
+        ):
+            with pytest.raises(ScanError, match=r"set_option\('resolution', 1200\)"):
+                dev.set_option("resolution", 1200)
+
+
 class TestSaneBackend:
     def test_list_scanners(self, mock_sane):
         mock_sane.get_devices.return_value = [

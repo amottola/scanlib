@@ -32,11 +32,12 @@ from scanlib.backends._escl import (
 
 
 class _FakeResponse:
-    def __init__(self, status):
+    def __init__(self, status, body=b""):
         self.status = status
+        self._body = body
 
     def read(self):
-        return b""
+        return self._body
 
     def getheader(self, name):
         return None
@@ -45,15 +46,16 @@ class _FakeResponse:
 class _FakeConn:
     """Minimal stand-in for http.client.HTTPConnection."""
 
-    def __init__(self, status):
+    def __init__(self, status, body=b""):
         self._status = status
+        self._body = body
         self.requests = 0
 
     def request(self, *args, **kwargs):
         self.requests += 1
 
     def getresponse(self):
-        return _FakeResponse(self._status)
+        return _FakeResponse(self._status, self._body)
 
 
 class TestCreateJobBusy:
@@ -67,6 +69,26 @@ class TestCreateJobBusy:
 
         with pytest.raises(ScannerBusyError):
             conn.create_job("<xml/>", retries=2, delay=0)
+
+
+class TestHttpErrorDetail:
+    def test_create_job_rejection_includes_scanner_reason(self, monkeypatch):
+        conn = _EsclConnection("1.2.3.4", 80, tls=False, resource_path="eSCL")
+        fake = _FakeConn(400, b"Unsupported\n  XResolution")
+        monkeypatch.setattr(conn, "_connect", lambda: fake)
+
+        with pytest.raises(
+            ScanError, match="ScanJobs POST returned 400: Unsupported XResolution"
+        ):
+            conn.create_job("<xml/>", retries=1, delay=0)
+
+    def test_error_detail_empty_and_truncated(self):
+        from scanlib.backends._escl import _error_detail
+
+        assert _error_detail(b"") == ""
+        assert _error_detail(b"   ") == ""
+        assert _error_detail(b"x" * 500) == ": " + "x" * 200
+        assert _error_detail(b"\xff\xfebad") == ": \ufffd\ufffdbad"
 
 
 class TestOpenUnavailable:
