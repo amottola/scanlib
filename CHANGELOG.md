@@ -45,6 +45,9 @@
   Python 3.10 or later (3.9 reached end of life in October 2025). The stable-ABI
   wheel is now tagged `cp310-abi3`, and free-threaded wheels are built for
   3.14t and 3.15t.
+- Free-threaded Python is now tested in CI on every push (3.14t and 3.15t on
+  all three platforms), including a check that importing scanlib and its
+  platform dependencies keeps the GIL disabled.
 - License metadata now uses the SPDX form (`license = "MIT"` plus
   `license-files`), fixing setuptools' deprecation warning during builds.
   Building from source requires setuptools 77 or later.
