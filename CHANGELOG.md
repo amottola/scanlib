@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Bug fixes
+
+- **WIA scan errors now say which step failed.** A generic driver error such as
+  `E_FAIL` used to surface as an opaque `Scan failed: (-2147467259, ...)` tuple,
+  with no way to tell whether the driver rejected a setting or the transfer
+  itself failed. The message now names the step (e.g. `while setting scan area
+  to 2480x3507 px at (0, 0)` or `during the transfer`) and shows the HRESULT in
+  hex (`HRESULT 0x80004005: ...`).
+
 ## 1.3.2
 
 ### Bug fixes

@@ -289,6 +289,77 @@ class TestScanPagesFeederEmpty:
         assert transfer.Download.call_count == 1
 
 
+class TestScanErrorStage:
+    """Generic HRESULTs (E_FAIL) must say which step of the scan failed."""
+
+    _E_FAIL = -2147467259  # 0x80004005
+
+    def _com_error(self):
+        exc = Exception("Unspecified error")
+        exc.hresult = self._E_FAIL
+        exc.text = "Unspecified error"
+        return exc
+
+    def _backend_with_item(self, item):
+        from scanlib._types import Scanner
+        from scanlib.backends import _wia
+
+        backend = _wia.WiaBackend()
+        scanner = Scanner("S", None, None, "wia", scanner_id="dev0")
+        backend._handles = {
+            scanner.id: (mock.MagicMock(), {ScanSource.FLATBED: item}, item)
+        }
+        return backend, scanner
+
+    def test_describe_com_error_formats_hex(self):
+        from scanlib.backends._wia import _describe_com_error
+
+        assert _describe_com_error(self._com_error()) == (
+            "HRESULT 0x80004005: Unspecified error"
+        )
+        assert _describe_com_error(ValueError("boom")) == "boom"
+
+    def test_transfer_failure_names_transfer(self, monkeypatch):
+        from scanlib.backends import _wia
+        from scanlib.backends._wia import IWiaTransfer
+
+        transfer = mock.MagicMock()
+        transfer.Download.side_effect = self._com_error()
+        item = mock.MagicMock()
+        item.QueryInterface.side_effect = lambda iface: (
+            transfer if iface is IWiaTransfer else mock.MagicMock()
+        )
+        backend, scanner = self._backend_with_item(item)
+        fake_cb = mock.MagicMock(pages=[], _aborted=False)
+        monkeypatch.setattr(_wia, "_TransferCallback", lambda *a, **k: fake_cb)
+
+        with pytest.raises(ScanError, match="during the transfer: HRESULT 0x80004005"):
+            backend._scan_pages_impl(scanner, ScanOptions(source=ScanSource.FLATBED))
+
+    def test_property_failure_names_setting(self, monkeypatch):
+        from scanlib.backends import _wia
+
+        item = mock.MagicMock()
+        backend, scanner = self._backend_with_item(item)
+
+        def fail_on_extent(storage, prop_id, value):
+            if prop_id == _wia._WIA_IPS_YEXTENT:
+                raise self._com_error()
+
+        monkeypatch.setattr(_wia, "_write_prop", fail_on_extent)
+        monkeypatch.setattr(_wia, "_write_prop_guid", lambda *a: None)
+
+        options = ScanOptions(
+            dpi=300,
+            source=ScanSource.FLATBED,
+            scan_area=ScanArea(0, 0, 2100, 2970),
+        )
+        with pytest.raises(
+            ScanError, match=r"while setting scan area to 2480x3507 px at \(0, 0\)"
+        ):
+            backend._scan_pages_impl(scanner, options)
+
+
 class TestReadWiaMaxScanArea:
     """Unit tests for _read_wia_max_scan_area fallback chain."""
 

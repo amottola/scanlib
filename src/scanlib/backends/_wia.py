@@ -662,6 +662,20 @@ else:
         return (None, None)
 
 
+def _describe_com_error(exc: BaseException) -> str:
+    """Render a COM error as ``HRESULT 0xHHHHHHHH: message`` for reports.
+
+    comtypes' ``COMError`` stringifies as a raw ``(hresult, text, details)``
+    tuple with a signed decimal HRESULT and a localized message; the hex
+    form is what Microsoft's documentation and search results use.
+    """
+    hr = getattr(exc, "hresult", None)
+    if not isinstance(hr, int):
+        return str(exc)
+    text = getattr(exc, "text", None) or ""
+    return f"HRESULT 0x{hr & 0xFFFFFFFF:08X}: {str(text).strip()}".rstrip(": ")
+
+
 def _make_propspec(prop_id: int) -> _PROPSPEC:
     ps = _PROPSPEC()
     ps.ulKind = _PRSPEC_PROPID
@@ -1288,6 +1302,10 @@ class WiaBackend:
         if child_item is None:
             raise ScanError("Scanner has no scan items")
 
+        # Which step is running, so a generic HRESULT (e.g. E_FAIL) in the
+        # error message says whether the driver rejected a setting or the
+        # transfer itself failed.
+        stage = "preparing the scan item"
         try:
             # Get property storage for the child item
             item_storage = child_item.QueryInterface(IWiaPropertyStorage)
@@ -1308,12 +1326,14 @@ class WiaBackend:
                     pass
 
             # Set resolution
+            stage = f"setting resolution to {options.dpi} dpi"
             _write_prop(item_storage, _WIA_IPS_XRES, options.dpi)
             _write_prop(item_storage, _WIA_IPS_YRES, options.dpi)
 
             # Set color mode
             wia_dt = _COLOR_TO_WIA_DATATYPE.get(options.color_mode)
             if wia_dt is not None:
+                stage = f"setting color mode to {options.color_mode.value}"
                 _write_prop(item_storage, _WIA_IPA_DATATYPE, wia_dt)
 
             # Set scan area (convert 1/10mm to pixels)
@@ -1324,20 +1344,27 @@ class WiaBackend:
                 y_px = int(sa.y * px_per_mm10)
                 width_px = int(sa.width * px_per_mm10)
                 height_px = int(sa.height * px_per_mm10)
+                stage = (
+                    f"setting scan area to {width_px}x{height_px} px "
+                    f"at ({x_px}, {y_px})"
+                )
                 _write_prop(item_storage, _WIA_IPS_XPOS, x_px)
                 _write_prop(item_storage, _WIA_IPS_YPOS, y_px)
                 _write_prop(item_storage, _WIA_IPS_XEXTENT, width_px)
                 _write_prop(item_storage, _WIA_IPS_YEXTENT, height_px)
 
             # Set format to BMP
+            stage = "setting transfer format to BMP"
             _write_prop_guid(item_storage, _WIA_IPA_FORMAT, _WIA_FORMAT_BMP)
 
             is_feeder = options.source == ScanSource.FEEDER
 
             # For feeder: scan all pages
             if is_feeder:
+                stage = "setting feeder page count"
                 _write_prop(item_storage, _WIA_IPS_PAGES, 0)
 
+            stage = "starting the transfer"
             check_progress(options.progress, 0)
 
             # Get IWiaTransfer and run download
@@ -1366,7 +1393,10 @@ class WiaBackend:
                         end_of_feeder = True
                     elif not all_pages and not callback.pages:
                         # Unrecognised failure with nothing scanned — a real error.
-                        raise ScanError(f"Scan failed: {exc}") from exc
+                        raise ScanError(
+                            "Scan failed during the transfer: "
+                            f"{_describe_com_error(exc)}"
+                        ) from exc
                     else:
                         # Unrecognised error after pages on a feeder — stop the
                         # run rather than risk looping on a repeating failure.
@@ -1395,4 +1425,6 @@ class WiaBackend:
         except (ScanAborted, ScanError, FeederEmptyError):
             raise
         except Exception as exc:
-            raise ScanError(f"Scan failed: {exc}") from exc
+            raise ScanError(
+                f"Scan failed while {stage}: {_describe_com_error(exc)}"
+            ) from exc
