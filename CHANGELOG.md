@@ -39,6 +39,12 @@
 - eSCL: a network error while creating a scan job raises
   `ScannerUnavailableError`.
 
+### Packaging
+
+- License metadata now uses the SPDX form (`license = "MIT"` plus
+  `license-files`), fixing setuptools' deprecation warning during builds.
+  Building from source requires setuptools 77 or later.
+
 ## 1.3.2
 
 ### Bug fixes
