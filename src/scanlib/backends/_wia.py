@@ -53,10 +53,10 @@ try:
 except (ImportError, ValueError):
     _HAS_WIN32 = False
 
-try:
-    from _scanlib_accel import bmp_to_raw as _bmp_to_raw
-except ImportError:
-    _bmp_to_raw = None  # type: ignore[assignment]
+# Required C extension (built on every platform).  Never guard this import:
+# a missing or broken extension must fail loudly here, not later inside a COM
+# callback where comtypes would turn the error into an anonymous E_FAIL.
+from _scanlib_accel import bmp_to_raw as _bmp_to_raw
 
 from .._types import (
     DISCOVERY_TIMEOUT,
@@ -174,6 +174,7 @@ _StiDeviceTypeScanner = 1
 _WIA_DEVINFO_ENUM_LOCAL = 0x10
 
 _S_OK = 0
+_E_FAIL = -2147467259  # 0x80004005, signed as comtypes expects
 
 # PROPVARIANT type tags
 _VT_EMPTY = 0
@@ -693,6 +694,21 @@ def _hr_code(exc: BaseException) -> str | None:
     return f"WIA 0x{hr & 0xFFFFFFFF:08X}"
 
 
+def _callback_failure(scanner, error: BaseException) -> ScanError:
+    """Error for an exception raised inside our IWiaTransferCallback.
+
+    This is a scanlib bug or a broken installation, not a scanner fault, so it
+    is named after the Python exception rather than the HRESULT WIA reports.
+    """
+    return scan_failure(
+        _log,
+        "Could not process the scanned image",
+        code=type(error).__name__,
+        detail=f"transfer callback failed on {scanner.id!r}: {error!r}",
+        exc_info=error,
+    )
+
+
 def _make_propspec(prop_id: int) -> _PROPSPEC:
     ps = _PROPSPEC()
     ps.ulKind = _PRSPEC_PROPID
@@ -1003,9 +1019,20 @@ class _TransferCallback(COMObject):
         self._abort_event = abort_event
         self._current_stream: int | None = None
         self._aborted = False
+        # First exception raised by our own callback code.  comtypes would
+        # log it and hand WIA a bare E_FAIL, which then surfaces from
+        # Download() indistinguishable from a driver failure.
+        self.error: BaseException | None = None
 
     def IWiaTransferCallback_TransferCallback(self, this, lFlags, pWiaTransferParams):
-        params = pWiaTransferParams[0]
+        try:
+            return self._on_transfer(pWiaTransferParams[0])
+        except Exception as exc:
+            if self.error is None:
+                self.error = exc
+            return _E_FAIL
+
+    def _on_transfer(self, params) -> int:
         msg = params.lMessage
 
         if msg == _WIA_TRANSFER_MSG_STATUS:
@@ -1041,6 +1068,14 @@ class _TransferCallback(COMObject):
     def IWiaTransferCallback_GetNextStream(
         self, this, lFlags, bstrItemName, bstrFullItemName, ppDestination
     ):
+        try:
+            return self._next_stream(ppDestination)
+        except Exception as exc:
+            if self.error is None:
+                self.error = exc
+            return _E_FAIL
+
+    def _next_stream(self, ppDestination) -> int:
         stream = c_void_p()
         hr = _ole32.CreateStreamOnHGlobal(None, True, byref(stream))
         if hr != _S_OK:
@@ -1420,6 +1455,8 @@ class WiaBackend:
                 try:
                     transfer.Download(0, callback)
                 except Exception as exc:
+                    if callback.error is not None:
+                        raise _callback_failure(scanner, callback.error) from exc
                     # Classify by HRESULT, never by message text.
                     hr = getattr(exc, "hresult", None)
                     detail = f"Download failed on {scanner.id!r}: {exc!r}"
@@ -1478,6 +1515,9 @@ class WiaBackend:
                         )
                         end_of_feeder = True
 
+                if callback.error is not None:
+                    # The driver ignored our failure HRESULT and carried on.
+                    raise _callback_failure(scanner, callback.error)
                 all_pages.extend(callback.pages)
 
                 if not is_feeder or end_of_feeder:

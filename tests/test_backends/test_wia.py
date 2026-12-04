@@ -251,7 +251,7 @@ class TestScanPagesFeederEmpty:
         child_map = {ScanSource.FLATBED: flatbed_item, ScanSource.FEEDER: feeder_item}
         backend._handles = {scanner.id: (mock.MagicMock(), child_map, flatbed_item)}
 
-        fake_cb = mock.MagicMock(pages=[], _aborted=False)
+        fake_cb = mock.MagicMock(pages=[], _aborted=False, error=None)
         monkeypatch.setattr(_wia, "_TransferCallback", lambda *a, **k: fake_cb)
 
         with pytest.raises(FeederEmptyError):
@@ -279,7 +279,7 @@ class TestScanPagesFeederEmpty:
             )
         }
 
-        fake_cb = mock.MagicMock(pages=[], _aborted=False)
+        fake_cb = mock.MagicMock(pages=[], _aborted=False, error=None)
         monkeypatch.setattr(_wia, "_TransferCallback", lambda *a, **k: fake_cb)
 
         with pytest.raises(FeederEmptyError):
@@ -328,7 +328,7 @@ class TestScanErrorStage:
             transfer if iface is IWiaTransfer else mock.MagicMock()
         )
         backend, scanner = self._backend_with_item(item)
-        fake_cb = mock.MagicMock(pages=[], _aborted=False)
+        fake_cb = mock.MagicMock(pages=[], _aborted=False, error=None)
         monkeypatch.setattr(_wia, "_TransferCallback", lambda *a, **k: fake_cb)
 
         with pytest.raises(ScanError) as exc_info:
@@ -351,12 +351,49 @@ class TestScanErrorStage:
             transfer if iface is IWiaTransfer else mock.MagicMock()
         )
         backend, scanner = self._backend_with_item(item)
-        fake_cb = mock.MagicMock(pages=[], _aborted=False)
+        fake_cb = mock.MagicMock(pages=[], _aborted=False, error=None)
         monkeypatch.setattr(_wia, "_TransferCallback", lambda *a, **k: fake_cb)
 
         with pytest.raises(ScanError) as exc_info:
             backend._scan_pages_impl(scanner, ScanOptions(source=ScanSource.FLATBED))
         assert str(exc_info.value) == MSG_PAPER_JAM
+
+    def test_callback_exception_is_reported_not_e_fail(self, monkeypatch):
+        # comtypes turns an exception in our COM callback into E_FAIL; the
+        # user must see the real cause, not "Scan failed ... (WIA 0x80004005)".
+        from scanlib.backends import _wia
+        from scanlib.backends._wia import IWiaTransfer
+
+        transfer = mock.MagicMock()
+        transfer.Download.side_effect = self._com_error()
+        item = mock.MagicMock()
+        item.QueryInterface.side_effect = lambda iface: (
+            transfer if iface is IWiaTransfer else mock.MagicMock()
+        )
+        backend, scanner = self._backend_with_item(item)
+        boom = TypeError("'NoneType' object is not callable")
+        fake_cb = mock.MagicMock(pages=[], _aborted=False, error=boom)
+        monkeypatch.setattr(_wia, "_TransferCallback", lambda *a, **k: fake_cb)
+
+        with pytest.raises(ScanError) as exc_info:
+            backend._scan_pages_impl(scanner, ScanOptions(source=ScanSource.FLATBED))
+        assert str(exc_info.value) == (
+            "Could not process the scanned image (TypeError)."
+        )
+        assert "not callable" in exc_info.value.detail
+
+    def test_callback_records_its_own_exception(self, monkeypatch):
+        from scanlib.backends import _wia
+
+        cb = _wia._TransferCallback(None)
+
+        def explode(params):
+            raise TypeError("boom")
+
+        monkeypatch.setattr(cb, "_on_transfer", explode)
+        hr = cb.IWiaTransferCallback_TransferCallback(None, 0, [object()])
+        assert hr == _wia._E_FAIL
+        assert isinstance(cb.error, TypeError)
 
     def test_property_failure_names_setting(self, monkeypatch):
         from scanlib.backends import _wia

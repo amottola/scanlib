@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Bug fixes
+
+- **WIA: errors inside the transfer callback are no longer reported as a
+  scanner failure.** comtypes converts an exception raised in a COM callback
+  into a bare `E_FAIL`, so a scanlib-side problem surfaced as `Scan failed
+  while transferring the image (WIA 0x80004005).` The callback now records the
+  exception and the scan fails with `Could not process the scanned image
+  (<ExceptionType>).`, with the traceback in `detail` and the log.
+- **WIA: a missing or unloadable `_scanlib_accel` extension now fails at
+  import.** The WIA backend silently replaced `bmp_to_raw` with `None` when the
+  extension could not be imported, so every scan failed only once the first
+  page arrived. Applications that freeze scanlib (PyInstaller, py2exe, …) must
+  bundle the top-level `_scanlib_accel` module alongside the `scanlib`
+  package.
+
 ## 1.3.3
 
 ### New features
